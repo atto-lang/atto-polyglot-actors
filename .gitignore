@@ -1,0 +1,14 @@
+build/
+__pycache__/
+node_modules/
+ebin/
+*.beam
+target/
+*.o
+*.so
+*.bundle
+*.dSYM/
+Makefile
+mkmf.log
+*.log
+erl_crash.dump
