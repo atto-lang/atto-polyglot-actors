@@ -1,0 +1,65 @@
+package io.github.attolang.actors;
+
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+import static java.lang.foreign.ValueLayout.ADDRESS;
+
+/** Language-neutral protocol + state schema. Copied by the runtime at spawn. */
+public final class Protocol implements AutoCloseable {
+    final MemorySegment ptr;
+    final Map<String, String> receives = new LinkedHashMap<>(), sends = new LinkedHashMap<>();
+    final Map<String, Integer> offsets = new LinkedHashMap<>();
+    private boolean closed;
+
+    public Protocol() {
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment out = a.allocate(ADDRESS);
+            Native.check(Native.call(Native.protocolCreate, out), "protocol_create");
+            ptr = out.get(ADDRESS, 0);
+        }
+    }
+
+    public Protocol receives(String type, String kind) {
+        try (Arena a = Arena.ofConfined()) {
+            Native.check(Native.call(Native.protocolReceives, ptr, a.allocateFrom(type), a.allocateFrom(kind)), "receives " + type);
+        }
+        receives.put(type, kind);
+        return this;
+    }
+
+    public Protocol sends(String type, String kind) {
+        try (Arena a = Arena.ofConfined()) {
+            Native.check(Native.call(Native.protocolSends, ptr, a.allocateFrom(type), a.allocateFrom(kind)), "sends " + type);
+        }
+        sends.put(type, kind);
+        return this;
+    }
+
+    public Protocol state(int version) {
+        Native.check(Native.call(Native.protocolState, ptr, version), "state");
+        return this;
+    }
+
+    public Protocol field(String name, String kind, int offset) {
+        try (Arena a = Arena.ofConfined()) {
+            Native.check(Native.call(Native.protocolField, ptr, a.allocateFrom(name), a.allocateFrom(kind), offset), "field " + name);
+        }
+        offsets.put(name, offset);
+        return this;
+    }
+
+    @Override
+    public void close() {
+        if (!closed) {
+            closed = true;
+            try {
+                Native.protocolDestroy.invokeExact(ptr);
+            } catch (Throwable t) {
+                throw new IllegalStateException(t);
+            }
+        }
+    }
+}

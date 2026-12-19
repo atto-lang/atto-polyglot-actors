@@ -1,0 +1,192 @@
+package atto
+
+// Conformance scenario for the Go binding (mirrors src/tests/test_core.c).
+
+import (
+	"errors"
+	"strings"
+	"testing"
+)
+
+func counterProto() *Protocol {
+	return MustProtocol(map[string]string{"Inc": "i64", "Get": "unit", "Boom": "unit"},
+		map[string]string{"Value": "i64"}, 1, map[string]Field{"count": {"i64", 0}})
+}
+
+func counter(t *Turn) error {
+	switch t.Type {
+	case "Inc":
+		c, err := t.GetI64("count")
+		if err != nil {
+			return err
+		}
+		return t.SetI64("count", c+DecodeI64(t.Payload))
+	case "Get":
+		c, err := t.GetI64("count")
+		if err != nil {
+			return err
+		}
+		return t.Reply("Value", EncodeI64(c))
+	case "Boom":
+		_ = t.Reply("Value", EncodeI64(-1))
+		panic("guest bug")
+	}
+	return nil
+}
+
+func newRT(t *testing.T, budget uint64) *Runtime {
+	rt, err := NewRuntime("go", budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(rt.Close)
+	return rt
+}
+
+func status(err error) int {
+	var e *Error
+	if errors.As(err, &e) {
+		return e.Status
+	}
+	return 0
+}
+
+func TestRoundTripAndIsolation(t *testing.T) {
+	rt := newRT(t, 64<<20)
+	a, _ := rt.Spawn("a", counterProto(), counter, 65536)
+	b, _ := rt.Spawn("b", counterProto(), counter, 65536)
+	rt.Send(a, "Inc", EncodeI64(40))
+	rt.Send(a, "Inc", EncodeI64(2))
+	rt.Send(b, "Inc", EncodeI64(1000))
+	rt.Send(a, "Get", nil)
+	rt.Send(b, "Get", nil)
+	if n, err := rt.Run(); n != 5 || err != nil {
+		t.Fatalf("run = %d, %v", n, err)
+	}
+	got := map[ActorID]int64{}
+	for m, _ := rt.Recv(); m != nil; m, _ = rt.Recv() {
+		got[m.Sender] = DecodeI64(m.Payload)
+	}
+	if got[a] != 42 || got[b] != 1000 || len(got) != 2 {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestNeutralTypeContract(t *testing.T) {
+	rt := newRT(t, 64<<20)
+	a, _ := rt.Spawn("a", counterProto(), counter, 65536)
+	if s := status(rt.Send(a, "Nope", nil)); s != ProtocolErr {
+		t.Fatalf("undeclared: %d", s)
+	}
+	if s := status(rt.Send(a, "Inc", []byte{1, 2})); s != Payload {
+		t.Fatalf("short i64: %d", s)
+	}
+	f, _ := rt.Spawn("f", MustProtocol(map[string]string{"Flag": "bool"}, nil, 1, nil), func(*Turn) error { return nil }, 64)
+	if s := status(rt.Send(f, "Flag", []byte{2})); s != Payload {
+		t.Fatalf("bool 2: %d", s)
+	}
+}
+
+func TestPanicIsContainedGuestFault(t *testing.T) {
+	rt := newRT(t, 64<<20)
+	a, _ := rt.Spawn("a", counterProto(), counter, 65536)
+	before, _, _, _ := rt.Stats()
+	rt.Send(a, "Boom", nil)
+	rt.Run()
+	if st, _ := rt.State(a); st != Failed {
+		t.Fatalf("state %d", st)
+	}
+	if m, _ := rt.Recv(); m != nil {
+		t.Fatal("staged send leaked")
+	}
+	if after, _, _, _ := rt.Stats(); after != before-65536 {
+		t.Fatalf("reserved %d -> %d", before, after)
+	}
+	c := rt.Controls()
+	if len(c) != 1 || c[0] != (Control{a, ControlFailed, GuestFault}) {
+		t.Fatalf("controls %v", c)
+	}
+}
+
+func TestAdmission(t *testing.T) {
+	rt := newRT(t, 100000)
+	if _, err := rt.Spawn("a", counterProto(), counter, 80000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Spawn("b", counterProto(), counter, 80000); status(err) != Admission {
+		t.Fatalf("admission: %v", err)
+	}
+}
+
+func TestWakeTicketFromGoroutine(t *testing.T) {
+	rt := newRT(t, 64<<20)
+	var ticket *Ticket
+	p := MustProtocol(map[string]string{"Start": "unit", "Done": "i64"}, map[string]string{"Value": "i64"}, 1, nil)
+	a, _ := rt.Spawn("w", p, func(t *Turn) error {
+		if t.Type == "Start" {
+			var err error
+			ticket, err = t.Ticket()
+			return err
+		}
+		return t.Send(Host, "Value", EncodeI64(DecodeI64(t.Payload)*2))
+	}, 4096)
+	rt.Send(a, "Start", nil)
+	rt.Run()
+	done := make(chan error)
+	go func() { done <- ticket.Wake("Done", EncodeI64(21)) }()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if s := status(ticket.Wake("Done", EncodeI64(1))); s != TicketErr {
+		t.Fatalf("second wake: %d", s)
+	}
+	rt.Run()
+	if m, _ := rt.Recv(); m == nil || DecodeI64(m.Payload) != 42 {
+		t.Fatalf("got %v", m)
+	}
+}
+
+func TestHotUpgradeWithRollback(t *testing.T) {
+	rt := newRT(t, 64<<20)
+	a, _ := rt.Spawn("a", counterProto(), counter, 65536)
+	rt.Send(a, "Inc", EncodeI64(5))
+	rt.Run()
+	v2 := func() *Protocol {
+		return MustProtocol(map[string]string{"Get": "unit"}, map[string]string{"Value": "f64"}, 2,
+			map[string]Field{"count": {"i64", 0}, "avg": {"f64", 8}})
+	}
+	rt.Upgrade(a, v2(), func(t *Turn) error { t.SetI64("count", 999); return errors.New("migration bug") })
+	rt.Run()
+	rt.Send(a, "Get", nil)
+	rt.Run()
+	if m, _ := rt.Recv(); m == nil || DecodeI64(m.Payload) != 5 {
+		t.Fatalf("rollback: %v", m)
+	}
+	rt.Upgrade(a, v2(), func(t *Turn) error {
+		if t.IsMigration() {
+			c, _ := t.GetI64("count")
+			return t.SetF64("avg", float64(c)/2)
+		}
+		v, _ := t.GetF64("avg")
+		return t.Reply("Value", EncodeF64(v))
+	})
+	rt.Run()
+	rt.Send(a, "Get", nil)
+	rt.Run()
+	if m, _ := rt.Recv(); m == nil || DecodeF64(m.Payload) != 2.5 {
+		t.Fatalf("migrated: %v", m)
+	}
+	c := rt.Controls()
+	if len(c) != 2 || c[0].Kind != ControlRolledBack || c[1].Kind != ControlUpgraded {
+		t.Fatalf("controls %v", c)
+	}
+}
+
+func TestAttoabiDescriptor(t *testing.T) {
+	rt := newRT(t, 64<<20)
+	a, _ := rt.Spawn("counter", counterProto(), counter, 65536)
+	j, err := rt.AbiJSON(a)
+	if err != nil || !strings.Contains(j, `"guest_language":"go"`) {
+		t.Fatalf("%q %v", j, err)
+	}
+}

@@ -1,0 +1,264 @@
+/*
+ * atto/actor.h — language-neutral actor host ABI, v1 (candidate).
+ *
+ * This is the C ABI that every language binding under langs/ links against.
+ * It implements the "foreign-language actor" contract of
+ * atto-spec/language/actor-language-host-abi-v1.md §4 on a native host:
+ *
+ *   protocol      -> atto_protocol_receives / atto_protocol_sends, checked on every send
+ *   state schema  -> atto_protocol_state / atto_protocol_field, laid out at heap offsets
+ *   capabilities  -> opaque generation-checked ids minted by the runtime, never by guests
+ *   effects       -> turn-scoped heap access, transactional sends, wake tickets
+ *
+ * ABI rules (from atto-spec/language/ffi-boundary-v1.md):
+ *   - Every integer in this header has an explicit width. No size_t, long, or C int.
+ *   - Booleans crossing the boundary are exactly 0 or 1; anything else is rejected.
+ *   - f64 interchange is IEEE-754 binary64, little-endian, NaN canonicalised to
+ *     0x7ff8000000000000.
+ *   - Heap offsets (Offset32) are actor-relative and are never host pointers.
+ *     Heap access is copy-only: no function returns a pointer into an actor heap.
+ *   - Ids (actor, turn, ticket) are opaque. Their bit layout is NOT part of the ABI;
+ *     guests must not construct, decode or do arithmetic on them. 0 is never valid
+ *     (except as the "host" sender id, ATTO_HOST).
+ *   - Guest-language exceptions/panics must never unwind through these functions.
+ *     A binding catches them and reports ATTO_E_GUEST_FAULT through atto_turn_end.
+ *   - The runtime never calls back into guest code. Bindings pull turns with
+ *     atto_next_turn and run handlers in their own language (no upcalls, no
+ *     reentrancy into a critical section).
+ *
+ * Every function is thread-safe. A given turn id may be used only until
+ * atto_turn_end; an actor never has two turns at once.
+ */
+#ifndef ATTO_ACTOR_H
+#define ATTO_ACTOR_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if defined(_WIN32)
+#  if defined(ATTO_ACTOR_BUILD)
+#    define ATTO_API __declspec(dllexport)
+#  else
+#    define ATTO_API __declspec(dllimport)
+#  endif
+#else
+#  define ATTO_API __attribute__((visibility("default")))
+#endif
+
+#define ATTO_ABI_MAJOR 1u
+#define ATTO_ABI_MINOR 0u
+
+/* ---------------------------------------------------------------- status */
+
+typedef int32_t atto_status;
+
+#define ATTO_OK                0
+#define ATTO_IDLE              1   /* nothing to do: no runnable turn / empty queue      */
+#define ATTO_E_INVALID_ARG    -1
+#define ATTO_E_ABI_MISMATCH   -2   /* caller compiled against another ABI major          */
+#define ATTO_E_NO_SUCH_ACTOR  -3
+#define ATTO_E_STALE          -4   /* id names a retired incarnation / ended turn        */
+#define ATTO_E_NOT_IN_TURN    -5   /* heap or send used outside the owning turn          */
+#define ATTO_E_PROTOCOL       -6   /* message type not in receives/sends                 */
+#define ATTO_E_PAYLOAD        -7   /* payload does not match the declared neutral type   */
+#define ATTO_E_BUDGET         -8   /* actor maxHeapBytes exhausted; nothing was charged  */
+#define ATTO_E_ADMISSION      -9   /* tenant aggregate budget would be exceeded          */
+#define ATTO_E_BOUNDS        -10   /* heap offset/length outside the allocated extent    */
+#define ATTO_E_MAILBOX_FULL  -11
+#define ATTO_E_BUFFER        -12   /* caller buffer too small; required lengths written  */
+#define ATTO_E_TICKET        -13   /* wake ticket unknown or already consumed            */
+#define ATTO_E_STATE         -14   /* actor lifecycle state forbids the operation        */
+#define ATTO_E_GUEST_FAULT   -15   /* reported by a binding when guest code threw        */
+#define ATTO_E_NO_MEMORY     -16
+
+/* Static string, never NULL. */
+ATTO_API const char *atto_status_name(atto_status status);
+
+/* (ATTO_ABI_MAJOR << 16) | ATTO_ABI_MINOR of the loaded library. */
+ATTO_API uint32_t atto_abi_version(void);
+
+/* ---------------------------------------------------------------- handles */
+
+typedef struct atto_system   atto_system;    /* one tenant / runtime instance  */
+typedef struct atto_protocol atto_protocol;  /* builder; copied at spawn       */
+
+typedef uint64_t atto_actor_id;
+typedef uint64_t atto_turn_id;
+typedef uint64_t atto_ticket_id;
+
+#define ATTO_HOST ((atto_actor_id)0)  /* sender id of host-injected mail; target id of the host outbox */
+
+/* Actor lifecycle states (atto_actor_state). */
+#define ATTO_ACTOR_RUNNING  1
+#define ATTO_ACTOR_FAILED   2
+#define ATTO_ACTOR_STOPPED  3
+
+/* Turn kinds (atto_turn_info). */
+#define ATTO_TURN_MESSAGE   0
+#define ATTO_TURN_MIGRATE   1   /* hot upgrade: message type "$migrate", payload i64 old schema version */
+
+/* Supervisor CONTROL notices (atto_next_control). Kept apart from application mail. */
+#define ATTO_CONTROL_FAILED        1  /* detail = outcome status of the failing turn     */
+#define ATTO_CONTROL_STOPPED       2
+#define ATTO_CONTROL_DEAD_LETTER   3  /* detail = reason status (MAILBOX_FULL, PROTOCOL, STALE) */
+#define ATTO_CONTROL_UPGRADED      4  /* detail = new schema version                     */
+#define ATTO_CONTROL_ROLLED_BACK   5  /* detail = outcome status of the migrate turn     */
+
+/* Fixed budget charge for each outstanding wake ticket (§2 rule 2). */
+#define ATTO_TICKET_CHARGE_BYTES 64u
+
+/* ---------------------------------------------------------------- system */
+
+/*
+ * abi_major must be ATTO_ABI_MAJOR as the caller was compiled; a mismatch is
+ * rejected before anything is created. substrate names the language-host
+ * substrate (e.g. "native", "cpython", "node", "jvm", "beam"); it is recorded
+ * in the .attoabi descriptor and confers no authority. tenant_budget_bytes is
+ * the aggregate heap budget every actor's maxHeapBytes is reserved against.
+ */
+ATTO_API atto_status atto_system_create(uint32_t abi_major, const char *substrate,
+                                        uint64_t tenant_budget_bytes, atto_system **out);
+/* Retires every actor (scrubbing heaps) and frees the system. NULL is a no-op. */
+ATTO_API void atto_system_destroy(atto_system *sys);
+/* Any out pointer may be NULL. reserved = sum of admitted maxHeapBytes;
+ * committed = bytes actually backing actor heaps + outstanding ticket charges. */
+ATTO_API atto_status atto_system_stats(atto_system *sys, uint64_t *reserved_bytes,
+                                       uint64_t *committed_bytes, uint32_t *live_actors);
+
+/* ---------------------------------------------------------------- protocol */
+
+/*
+ * Payload kinds (the v1 neutral type contract):
+ *   "unit"  0 bytes
+ *   "bool"  1 byte, exactly 0 or 1
+ *   "i64"   8 bytes, little-endian two's complement
+ *   "f64"   8 bytes, little-endian binary64 (NaN canonicalised on delivery)
+ *   "utf8"  well-formed UTF-8 (structured data: JSON text inside utf8)
+ *   "bytes" opaque
+ * Message type names: [A-Za-z_][A-Za-z0-9_.]{0,127}. Names starting with '$'
+ * are reserved for the runtime.
+ * Field kinds: "bool" (1 byte), "i64", "f64" (8 bytes); offsets 8-byte aligned,
+ * non-overlapping. Declared fields are zero-initialised at spawn.
+ */
+ATTO_API atto_status atto_protocol_create(atto_protocol **out);
+ATTO_API void        atto_protocol_destroy(atto_protocol *proto);
+ATTO_API atto_status atto_protocol_receives(atto_protocol *proto, const char *type, const char *payload_kind);
+ATTO_API atto_status atto_protocol_sends(atto_protocol *proto, const char *type, const char *payload_kind);
+ATTO_API atto_status atto_protocol_state(atto_protocol *proto, uint32_t schema_version);
+ATTO_API atto_status atto_protocol_field(atto_protocol *proto, const char *name, const char *kind, uint32_t offset);
+
+/* ---------------------------------------------------------------- actors */
+
+/*
+ * Admission: max_heap_bytes (<= 4 GiB, Offset32 domain) is reserved against
+ * the tenant budget; exceeding it returns ATTO_E_ADMISSION and admits nothing.
+ * guest_language names the language the actor body is written in.
+ * mailbox_capacity 0 means the runtime default (1024).
+ */
+ATTO_API atto_status atto_actor_spawn(atto_system *sys, const char *name, const char *guest_language,
+                                      const atto_protocol *proto, uint64_t max_heap_bytes,
+                                      uint32_t mailbox_capacity, atto_actor_id *out);
+/* Graceful stop. If the actor is in a turn, retirement happens when the turn ends. */
+ATTO_API atto_status atto_actor_stop(atto_system *sys, atto_actor_id actor);
+/* ATTO_ACTOR_RUNNING / FAILED / STOPPED until the slot is reused, then ATTO_E_STALE. */
+ATTO_API atto_status atto_actor_state(atto_system *sys, atto_actor_id actor, int32_t *out_state);
+/*
+ * Hot upgrade (chapter 27 §3). next.schema_version must be greater than the
+ * current one. The upgrade drains: the actor's next turn is a MIGRATE turn
+ * that runs before any queued mail. Ending it with ATTO_OK commits the new
+ * protocol and dead-letters queued mail the new protocol no longer receives;
+ * any other outcome restores the heap byte-for-byte and keeps the old protocol.
+ */
+ATTO_API atto_status atto_actor_upgrade(atto_system *sys, atto_actor_id actor, const atto_protocol *next);
+/*
+ * Machine-readable .attoabi descriptor (JSON) with the language-host profile:
+ * substrate, guest language, quota, protocol and state schema. u64 values are
+ * decimal strings. On ATTO_E_BUFFER, *len is the required size excluding NUL.
+ */
+ATTO_API atto_status atto_actor_abi_json(atto_system *sys, atto_actor_id actor,
+                                         char *buf, uint32_t cap, uint32_t *len);
+
+/* ---------------------------------------------------------------- mail */
+
+/* Host -> actor. Checked against the target's receives. */
+ATTO_API atto_status atto_send(atto_system *sys, atto_actor_id to, const char *type,
+                               const uint8_t *payload, uint32_t len);
+
+/*
+ * Turns. atto_next_turn claims the next runnable actor and returns ATTO_IDLE
+ * when there is none. Type strings are written NUL-terminated (cap must
+ * include the NUL); lengths exclude it. On ATTO_E_BUFFER nothing is consumed
+ * and the required lengths are written, so callers may retry. Any length or
+ * buffer pointer may be NULL when the caller does not need it.
+ */
+ATTO_API atto_status atto_next_turn(atto_system *sys, atto_turn_id *out);
+ATTO_API atto_status atto_turn_info(atto_system *sys, atto_turn_id turn, atto_actor_id *actor,
+                                    atto_actor_id *sender, int32_t *kind);
+ATTO_API atto_status atto_turn_message(atto_system *sys, atto_turn_id turn,
+                                       char *type_buf, uint32_t type_cap, uint32_t *type_len,
+                                       uint8_t *payload_buf, uint32_t payload_cap, uint32_t *payload_len);
+/* Staged: published only if the turn ends with ATTO_OK. Checked against the
+ * sender's sends and the target's receives (to == ATTO_HOST: sends only). */
+ATTO_API atto_status atto_turn_send(atto_system *sys, atto_turn_id turn, atto_actor_id to,
+                                    const char *type, const uint8_t *payload, uint32_t len);
+/* outcome ATTO_OK commits staged sends. Any other outcome on a MESSAGE turn
+ * fails the actor: staged sends are discarded, the heap is scrubbed and its
+ * budget refunded exactly once, and a CONTROL_FAILED notice is queued. */
+ATTO_API atto_status atto_turn_end(atto_system *sys, atto_turn_id turn, atto_status outcome);
+
+/* Host outbox: mail actors sent to ATTO_HOST. Same buffer protocol as turns,
+ * except that a message is dequeued only when type_buf (and, for a non-empty
+ * payload, payload_buf) are given and large enough; otherwise ATTO_E_BUFFER
+ * reports the lengths and the message stays queued. */
+ATTO_API atto_status atto_host_recv(atto_system *sys, atto_actor_id *sender,
+                                    char *type_buf, uint32_t type_cap, uint32_t *type_len,
+                                    uint8_t *payload_buf, uint32_t payload_cap, uint32_t *payload_len);
+/* Supervisor CONTROL queue. ATTO_IDLE when empty. */
+ATTO_API atto_status atto_next_control(atto_system *sys, atto_actor_id *actor, int32_t *kind, int32_t *detail);
+
+/* ---------------------------------------------------------------- actor heap (turn-scoped, copy-only) */
+
+/* 8-byte-aligned bump allocation; zeroed. Charged to maxHeapBytes. */
+ATTO_API atto_status atto_heap_alloc(atto_system *sys, atto_turn_id turn, uint32_t size, uint32_t *out_offset);
+ATTO_API atto_status atto_heap_read(atto_system *sys, atto_turn_id turn, uint32_t offset, uint8_t *buf, uint32_t len);
+ATTO_API atto_status atto_heap_write(atto_system *sys, atto_turn_id turn, uint32_t offset, const uint8_t *buf, uint32_t len);
+ATTO_API atto_status atto_heap_get_i64(atto_system *sys, atto_turn_id turn, uint32_t offset, int64_t *out);
+ATTO_API atto_status atto_heap_set_i64(atto_system *sys, atto_turn_id turn, uint32_t offset, int64_t value);
+ATTO_API atto_status atto_heap_get_f64(atto_system *sys, atto_turn_id turn, uint32_t offset, double *out);
+ATTO_API atto_status atto_heap_set_f64(atto_system *sys, atto_turn_id turn, uint32_t offset, double value);
+ATTO_API atto_status atto_heap_get_bool(atto_system *sys, atto_turn_id turn, uint32_t offset, uint8_t *out);
+ATTO_API atto_status atto_heap_set_bool(atto_system *sys, atto_turn_id turn, uint32_t offset, uint8_t value);
+/* used = allocated extent incl. declared fields; budget = maxHeapBytes. */
+ATTO_API atto_status atto_heap_usage(atto_system *sys, atto_turn_id turn, uint32_t *used, uint64_t *budget);
+
+/* ---------------------------------------------------------------- wake tickets */
+
+/*
+ * A one-shot ticket lets work outside the turn (a host-language thread, timer
+ * or I/O callback) resume the actor by mail, never by touching its heap.
+ * Each outstanding ticket charges ATTO_TICKET_CHARGE_BYTES to the actor's
+ * budget, refunded exactly once on wake, cancel or retirement.
+ * atto_wake may be called from any thread. The woken message's sender is the
+ * actor itself (a self-resume), so reply targets must be carried in state.
+ */
+ATTO_API atto_status atto_turn_ticket(atto_system *sys, atto_turn_id turn, atto_ticket_id *out);
+ATTO_API atto_status atto_wake(atto_system *sys, atto_ticket_id ticket, const char *type,
+                               const uint8_t *payload, uint32_t len);
+ATTO_API atto_status atto_ticket_cancel(atto_system *sys, atto_ticket_id ticket);
+
+/* ---------------------------------------------------------------- canonical scalar interchange */
+
+/* Encode/decode the v1 scalar payloads. Pure functions; no system needed. */
+ATTO_API void        atto_encode_i64(int64_t value, uint8_t out[8]);
+ATTO_API int64_t     atto_decode_i64(const uint8_t in[8]);
+ATTO_API void        atto_encode_f64(double value, uint8_t out[8]);
+ATTO_API double      atto_decode_f64(const uint8_t in[8]);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* ATTO_ACTOR_H */

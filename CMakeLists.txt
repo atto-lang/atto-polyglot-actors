@@ -1,0 +1,28 @@
+cmake_minimum_required(VERSION 3.16)
+project(atto_polyglot_actors C CXX)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_VISIBILITY_PRESET hidden)
+find_package(Threads REQUIRED)
+
+add_library(atto_actor SHARED src/actor.c)
+add_library(atto_actor_static STATIC src/actor.c)
+foreach(t atto_actor atto_actor_static)
+  target_include_directories(${t} PUBLIC src/include)
+  target_compile_definitions(${t} PRIVATE ATTO_ACTOR_BUILD=1)
+  target_link_libraries(${t} PUBLIC Threads::Threads)
+  set_target_properties(${t} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endforeach()
+set_target_properties(atto_actor_static PROPERTIES OUTPUT_NAME atto_actor)
+
+enable_testing()
+add_executable(test_core src/tests/test_core.c)
+target_link_libraries(test_core atto_actor_static)
+add_test(NAME core COMMAND test_core)
+add_executable(test_cpp src/tests/test_cpp.cpp)
+set_target_properties(test_cpp PROPERTIES CXX_STANDARD 17)
+target_link_libraries(test_cpp atto_actor_static)
+add_test(NAME cpp COMMAND test_cpp)
+
+install(TARGETS atto_actor atto_actor_static)
+install(DIRECTORY src/include/atto DESTINATION include)

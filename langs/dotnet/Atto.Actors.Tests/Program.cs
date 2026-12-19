@@ -1,0 +1,113 @@
+// Conformance scenario for the .NET binding (mirrors src/tests/test_core.c).
+using Atto.Actors;
+
+int passed = 0, failed = 0;
+void Check(bool ok, string what) { if (ok) passed++; else { failed++; Console.Error.WriteLine("FAIL " + what); } }
+void Expect(int status, Action a, string what)
+{
+    try { a(); Check(false, what + " (no exception)"); }
+    catch (AttoException e) { Check(e.Status == status, $"{what} got {e.Status}"); }
+}
+
+Protocol CounterProto() => new Protocol().Receives("Inc", "i64").Receives("Get", "unit").Receives("Boom", "unit")
+    .Sends("Value", "i64").State(1).Field("count", "i64", 0);
+
+void Counter(Turn t)
+{
+    switch (t.Type)
+    {
+        case "Inc": t.SetI64("count", t.GetI64("count") + (long)t.Value!); break;
+        case "Get": t.Reply("Value", t.GetI64("count")); break;
+        case "Boom": t.Reply("Value", -1L); throw new InvalidOperationException("guest bug");
+    }
+}
+
+long I64(Message? m) => (long)Codec.Decode("i64", m!.Value.Payload)!;
+
+using (var rt = new Runtime())
+{
+    var a = rt.Spawn("a", CounterProto(), Counter);
+    var b = rt.Spawn("b", CounterProto(), Counter);
+    rt.Send(a, "Inc", 40L); rt.Send(a, "Inc", 2L); rt.Send(b, "Inc", 1000L);
+    rt.Send(a, "Get"); rt.Send(b, "Get");
+    Check(rt.Run() == 5, "five turns");
+    var got = new Dictionary<ulong, long>();
+    for (Message? m; (m = rt.Recv()) is not null;) got[m.Value.Sender] = I64(m);
+    Check(got.Count == 2 && got[a] == 42 && got[b] == 1000, "round trip + isolation");
+}
+
+using (var rt = new Runtime())
+{
+    var a = rt.Spawn("a", CounterProto(), Counter);
+    Expect(Status.Protocol, () => rt.SendRaw(a, "Nope", []), "undeclared type");
+    Expect(Status.Payload, () => rt.SendRaw(a, "Inc", [1, 2]), "short i64");
+    var f = rt.Spawn("f", new Protocol().Receives("Flag", "bool"), _ => { });
+    Expect(Status.Payload, () => rt.SendRaw(f, "Flag", [2]), "bool must be 0/1");
+}
+
+using (var rt = new Runtime())
+{
+    var a = rt.Spawn("a", CounterProto(), Counter);
+    var before = rt.Stats().Reserved;
+    rt.Send(a, "Boom");
+    rt.Run();
+    Check(rt.State(a) == Status.Failed, "failed state");
+    Check(rt.Recv() is null, "staged send discarded");
+    Check(rt.Stats().Reserved == before - (64 << 10), "budget refunded");
+    var c = rt.Controls();
+    Check(c.Count == 1 && c[0] == new Control(a, Status.ControlFailed, Status.GuestFault), "control notice");
+}
+
+using (var rt = new Runtime("clr", 100_000))
+{
+    rt.Spawn("a", CounterProto(), Counter, 80_000);
+    Expect(Status.Admission, () => rt.Spawn("b", CounterProto(), Counter, 80_000), "admission");
+}
+
+using (var rt = new Runtime())
+{
+    Ticket? ticket = null;
+    var a = rt.Spawn("w", new Protocol().Receives("Start", "unit").Receives("Done", "i64").Sends("Value", "i64"), t =>
+    {
+        if (t.Type == "Start") ticket = t.Ticket();
+        else t.Send(Status.Host, "Value", (long)t.Value! * 2);
+    });
+    rt.Send(a, "Start");
+    rt.Run();
+    await Task.Run(() => ticket!.Wake("Done", 21L));
+    Expect(Status.Ticket, () => ticket!.Wake("Done", 1L), "ticket is one-shot");
+    rt.Run();
+    Check(I64(rt.Recv()) == 42, "woken from the thread pool");
+}
+
+using (var rt = new Runtime())
+{
+    var a = rt.Spawn("a", CounterProto(), Counter);
+    rt.Send(a, "Inc", 5L);
+    rt.Run();
+    Protocol V2() => new Protocol().Receives("Get", "unit").Sends("Value", "f64").State(2).Field("count", "i64", 0).Field("avg", "f64", 8);
+    rt.Upgrade(a, V2(), t => { t.SetI64("count", 999); throw new InvalidOperationException("migration bug"); });
+    rt.Run();
+    rt.Send(a, "Get");
+    rt.Run();
+    Check(I64(rt.Recv()) == 5, "rollback restored heap + handler");
+    rt.Upgrade(a, V2(), t =>
+    {
+        if (t.IsMigration) t.SetF64("avg", t.GetI64("count") / 2.0);
+        else t.Reply("Value", t.GetF64("avg"));
+    });
+    rt.Run();
+    rt.Send(a, "Get");
+    rt.Run();
+    Check((double)Codec.Decode("f64", rt.Recv()!.Value.Payload)! == 2.5, "migrated state");
+    Check(rt.Controls().Select(c => c.Kind).SequenceEqual([Status.ControlRolledBack, Status.ControlUpgraded]), "upgrade controls");
+}
+
+using (var rt = new Runtime())
+{
+    var j = rt.AbiJson(rt.Spawn("counter", CounterProto(), Counter, language: "fsharp"));
+    Check(j.Contains("\"substrate\":\"clr\"") && j.Contains("\"guest_language\":\"fsharp\""), "attoabi");
+}
+
+Console.WriteLine($"dotnet: {passed} passed, {failed} failed");
+return failed == 0 ? 0 : 1;

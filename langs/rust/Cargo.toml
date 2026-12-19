@@ -1,0 +1,9 @@
+[package]
+name = "atto-actors"
+version = "0.1.0"
+edition = "2021"
+description = "Rust binding for the atto actor host ABI v1 (candidate)"
+links = "atto_actor"
+build = "build.rs"
+
+[dependencies]
