@@ -1,8 +1,8 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.20)
 project(atto_polyglot_actors C CXX)
 
 set(CMAKE_C_STANDARD 11)
-set(CMAKE_C_VISIBILITY_PRESET hidden)
+set(CMAKE_C_STANDARD_REQUIRED ON)
 find_package(Threads REQUIRED)
 
 add_library(atto_actor SHARED src/actor.c)
@@ -11,11 +11,23 @@ foreach(t atto_actor atto_actor_static)
   target_include_directories(${t} PUBLIC src/include)
   target_compile_definitions(${t} PRIVATE ATTO_ACTOR_BUILD=1)
   target_link_libraries(${t} PUBLIC Threads::Threads)
-  set_target_properties(${t} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  set_target_properties(${t} PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
 endforeach()
 set_target_properties(atto_actor_static PROPERTIES OUTPUT_NAME atto_actor)
 
+# The original console host has a separate ABI used by the demo bindings.
+add_library(atto_abi STATIC src/atto_value.c src/atto_host_console.c)
+add_library(atto_abi_shared SHARED src/atto_value.c src/atto_host_console.c)
+foreach(t atto_abi atto_abi_shared)
+  target_include_directories(${t} PUBLIC src/include)
+  set_target_properties(${t} PROPERTIES POSITION_INDEPENDENT_CODE ON OUTPUT_NAME atto_abi)
+endforeach()
+
 enable_testing()
+add_executable(test_console_core tests/test_core.c)
+target_link_libraries(test_console_core PRIVATE atto_abi)
+add_test(NAME console_core COMMAND test_console_core)
+
 add_executable(test_core src/tests/test_core.c)
 target_link_libraries(test_core atto_actor_static)
 add_test(NAME core COMMAND test_core)

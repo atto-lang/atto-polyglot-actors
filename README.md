@@ -124,3 +124,20 @@ What this does **not** claim: confinement of the embedded runtimes themselves
 (spec §2 rule 3: CPython/V8/JVM memory is not charged to `maxHeapBytes`; only
 actor heap state and ticket charges are), certification of any atto backend, or
 cross-backend `.attoabi` byte parity. See [docs/ABI.md](docs/ABI.md#gaps).
+
+### Console host demos
+
+CMake 3.20+ builds both the actor core and the separate console scaffold
+(`atto/abi.h`, `libatto_abi`). Run `cmake -S . -B build && cmake --build build`
+from the repository root, then `ctest --test-dir build` to test both.
+
+The default Node build uses only the actor core. To also run the synchronous
+console demo after the CMake build, run these commands in `langs/nodejs`
+with node-gyp installed. The console registry is process-global and intended
+for a single Node environment without worker threads.
+
+```sh
+npm install --no-save --ignore-scripts node-addon-api@8
+GYP_DEFINES=with_console_abi=1 node-gyp rebuild
+node demo.js
+```
