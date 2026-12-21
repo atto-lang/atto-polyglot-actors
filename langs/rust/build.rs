@@ -1,0 +1,44 @@
+// Compiles the native core (src/actor.c) into a static library with the system
+// C compiler. No build-dependencies: set CC to override the compiler, or
+// ATTO_ACTOR_LIB_DIR to link a prebuilt libatto_actor instead.
+use std::{env, path::PathBuf, process::Command};
+
+fn main() {
+    let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("../..");
+    let src = root.join("src/actor.c");
+    println!("cargo:rerun-if-changed={}", src.display());
+    println!("cargo:rerun-if-changed={}", root.join("src/include/atto/actor.h").display());
+    println!("cargo:rerun-if-env-changed=ATTO_ACTOR_LIB_DIR");
+
+    if let Ok(dir) = env::var("ATTO_ACTOR_LIB_DIR") {
+        println!("cargo:rustc-link-search=native={dir}");
+        println!("cargo:rustc-link-lib=atto_actor");
+        return;
+    }
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let obj = out.join("actor.o");
+    let cc = env::var("CC").unwrap_or_else(|_| "cc".into());
+    let ok = Command::new(&cc)
+        .args(["-std=c11", "-O2", "-fPIC", "-c"])
+        .arg(format!("-I{}", root.join("src/include").display()))
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj)
+        .status()
+        .expect("failed to run the C compiler")
+        .success();
+    assert!(ok, "compiling src/actor.c failed");
+    let ok = Command::new("ar")
+        .arg("rcs")
+        .arg(out.join("libatto_actor.a"))
+        .arg(&obj)
+        .status()
+        .expect("failed to run ar")
+        .success();
+    assert!(ok, "ar failed");
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=atto_actor");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        println!("cargo:rustc-link-lib=pthread");
+    }
+}

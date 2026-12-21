@@ -7,6 +7,7 @@
 #include <napi.h>
 
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -16,40 +17,54 @@ namespace {
 
 // ---------------------------------------------------------------- value I/O
 
+// The console host dispatches synchronously. Keep borrowed spans alive
+// through reply conversion and restore the outer frame on nested sends.
+struct SendFrame {
+  static thread_local SendFrame* current;
+  SendFrame* previous = current;
+  std::deque<std::string> strings;
+  std::deque<std::vector<atto_value_t>> lists;
+  std::deque<std::vector<atto_pair_t>> maps;
+  SendFrame() { current = this; }
+  ~SendFrame() { current = previous; }
+};
+thread_local SendFrame* SendFrame::current = nullptr;
+
 atto_value_t ToAtto(const Napi::Env& env, const Napi::Value& v) {
   if (v.IsNumber()) {
     double d = v.As<Napi::Number>().DoubleValue();
-    if (d >= -9223372036854775808.0 && d <= 9223372036854775807.0 &&
+    if (d >= -9223372036854775808.0 && d < 9223372036854775808.0 &&
         d == static_cast<double>(static_cast<int64_t>(d))) {
       return atto_i64(static_cast<int64_t>(d));
     }
     return atto_f64(d);
   }
   if (v.IsBoolean()) return atto_bool(v.As<Napi::Boolean>().Value());
-  if (v.IsBigInt())
-    return atto_i64(static_cast<int64_t>(v.As<Napi::BigInt>().Int64Value()));
+  if (v.IsBigInt()) {
+    bool lossless;
+    auto n = v.As<Napi::BigInt>().Int64Value(&lossless);
+    return lossless ? atto_i64(n) : atto_nil();
+  }
+  auto& frame = *SendFrame::current;
   if (v.IsString()) {
-    Napi::String s = v.As<Napi::String>();
-    size_t len = 0;
-    const char* data = s.Utf8Value(&len);
-    return atto_string(data, static_cast<uint32_t>(len));
+    auto& str = frame.strings.emplace_back(v.As<Napi::String>().Utf8Value());
+    return atto_string(str.data(), static_cast<uint32_t>(str.size()));
   }
   if (v.IsArray()) {
     Napi::Array arr = v.As<Napi::Array>();
-    std::vector<atto_value_t> items(arr.Length());
+    auto& items = frame.lists.emplace_back(arr.Length());
     for (uint32_t i = 0; i < arr.Length(); i++) items[i] = ToAtto(env, arr[i]);
     return atto_list(items.data(), static_cast<uint32_t>(items.size()));
   }
   if (v.IsObject()) {
     Napi::Object obj = v.As<Napi::Object>();
     Napi::Array keys = obj.GetPropertyNames();
-    std::vector<atto_pair_t> pairs(keys.Length());
+    auto& pairs = frame.maps.emplace_back(keys.Length());
     for (uint32_t i = 0; i < keys.Length(); i++) {
-      Napi::String k = keys[i].As<Napi::String>();
-      size_t klen = 0;
-      const char* kdata = k.Utf8Value(&klen);
-      pairs[i].key = kdata;
-      pairs[i].key_len = static_cast<uint32_t>(klen);
+      auto k = keys.Get(i).ToString();
+      auto& key = frame.strings.emplace_back(k.Utf8Value());
+      pairs[i].key = key.data();
+      pairs[i].key_len = static_cast<uint32_t>(key.size());
       pairs[i].value = ToAtto(env, obj.Get(k));
     }
     return atto_map(pairs.data(), static_cast<uint32_t>(pairs.size()));
@@ -96,6 +111,7 @@ Napi::Value FromAtto(const Napi::Env& env, atto_value_t v) {
 // ---------------------------------------------------------------- actor ops
 
 struct ActorState {
+  atto_actor_ops_t ops{};
   Napi::FunctionReference on_message;
   Napi::FunctionReference on_spawn;     // optional
   Napi::FunctionReference on_terminate; // optional
@@ -105,10 +121,10 @@ int js_on_spawn(void* ctx, uint64_t actor, atto_value_t init) {
   auto* st = static_cast<ActorState*>(ctx);
   if (!st->on_spawn) return 0;
   Napi::Env env = st->on_spawn.Env();
-  Napi::Function cb = st->on_spawn.Get(env);
-  Napi::Value args[2] = {
+  Napi::Function cb = st->on_spawn.Value();
+  napi_value args[2] = {
       Napi::Number::New(env, static_cast<double>(actor)), FromAtto(env, init)};
-  Napi::Value r = cb.Call(args, 2);
+  Napi::Value r = cb.Call(2, args);
   if (r.IsBoolean() && !r.As<Napi::Boolean>().Value()) return 1;
   return 0;
 }
@@ -117,18 +133,18 @@ void js_on_message(void* ctx, uint64_t actor, atto_value_t msg,
                    atto_value_t* out) {
   auto* st = static_cast<ActorState*>(ctx);
   Napi::Env env = st->on_message.Env();
-  Napi::Function cb = st->on_message.Get(env);
-  Napi::Value args[2] = {
+  Napi::Function cb = st->on_message.Value();
+  napi_value args[2] = {
       Napi::Number::New(env, static_cast<double>(actor)), FromAtto(env, msg)};
-  *out = ToAtto(env, cb.Call(args, 2));
+  *out = ToAtto(env, cb.Call(2, args));
 }
 
 void js_on_terminate(void* ctx, uint64_t actor) {
   auto* st = static_cast<ActorState*>(ctx);
   if (!st->on_terminate) return;
   Napi::Env env = st->on_terminate.Env();
-  Napi::Function cb = st->on_terminate.Get(env);
-  cb.Call({Napi::Number::New(env, static_cast<double>(actor))}, 1);
+  Napi::Function cb = st->on_terminate.Value();
+  cb.Call({Napi::Number::New(env, static_cast<double>(actor))});
 }
 
 // ---------------------------------------------------------------- exports
@@ -141,15 +157,15 @@ Napi::Value Spawn(const Napi::CallbackInfo& info) {
     return env.Null();
   }
   auto* st = new ActorState{};
-  st->on_message.Reset(info[0].As<Napi::Function>());
+  st->on_message.Reset(info[0].As<Napi::Function>(), 1);
   if (info.Length() > 1 && info[1].IsObject()) {
     Napi::Object opts = info[1].As<Napi::Object>();
     if (opts.Has("onSpawn") && opts.Get("onSpawn").IsFunction())
-      st->on_spawn.Reset(opts.Get("onSpawn").As<Napi::Function>());
+      st->on_spawn.Reset(opts.Get("onSpawn").As<Napi::Function>(), 1);
     if (opts.Has("onTerminate") && opts.Get("onTerminate").IsFunction())
-      st->on_terminate.Reset(opts.Get("onTerminate").As<Napi::Function>());
+      st->on_terminate.Reset(opts.Get("onTerminate").As<Napi::Function>(), 1);
   }
-  atto_actor_ops_t ops{};
+  auto& ops = st->ops;
   ops.on_spawn = js_on_spawn;
   ops.on_message = js_on_message;
   ops.on_terminate = js_on_terminate;
@@ -158,13 +174,15 @@ Napi::Value Spawn(const Napi::CallbackInfo& info) {
   Napi::Object result = Napi::Object::New(env);
   result.Set("pid", Napi::Number::New(env, static_cast<double>(pid)));
   result.Set("ok", Napi::Boolean::New(env, pid != 0));
-  result.Set("state", Napi::External<ActorState>::New(env, st,
-      [](Napi::Env, ActorState* s) {
-        s->on_message.Reset();
-        s->on_spawn.Reset();
-        s->on_terminate.Reset();
-        delete s;
-      }));
+  // The console registry retains the ops pointer for the environment lifetime.
+  if (pid) {
+    napi_add_env_cleanup_hook(env, [](void* ptr) {
+      delete static_cast<ActorState*>(ptr);
+    }, st);
+    result.Set("state", Napi::External<ActorState>::New(env, st));
+  } else {
+    delete st;
+  }
   return result;
 }
 
@@ -177,13 +195,15 @@ Napi::Value Send(const Napi::CallbackInfo& info) {
   }
   uint64_t pid =
       static_cast<uint64_t>(info[0].As<Napi::Number>().DoubleValue());
+  SendFrame frame;
   return FromAtto(env,
                   atto_console_host()->send(nullptr, pid, ToAtto(env, info[1])));
 }
 
-void Init(Napi::Env env, Napi::Object exports) {
+Napi::Object Init(Napi::Env env, Napi::Object exports) {
   exports.Set("spawn", Napi::Function::New(env, Spawn));
   exports.Set("send", Napi::Function::New(env, Send));
+  return exports;
 }
 
 NODE_API_MODULE(atto_abi, Init)

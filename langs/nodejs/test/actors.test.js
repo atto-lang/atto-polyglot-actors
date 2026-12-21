@@ -1,0 +1,107 @@
+'use strict';
+// Conformance scenario for the Node.js binding (mirrors src/tests/test_core.c).
+const test = require('node:test');
+const assert = require('node:assert');
+const { Runtime, Protocol, codec, HOST, ActorState, Control, Status } = require('..');
+
+const COUNTER = {
+  receives: { Inc: 'i64', Get: 'unit', Boom: 'unit' },
+  sends: { Value: 'i64' },
+  fields: { count: ['i64', 0] },
+};
+const counter = (t) => {
+  if (t.type === 'Inc') t.setI64('count', t.getI64('count') + t.value);
+  else if (t.type === 'Get') t.reply('Value', t.getI64('count'));
+  else if (t.type === 'Boom') { t.reply('Value', -1n); throw new Error('guest bug'); }
+};
+const rejects = (fn, status) => assert.throws(fn, (e) => e.status === status);
+
+test('round trip and heap isolation', () => {
+  const rt = new Runtime();
+  const a = rt.spawn('a', new Protocol(COUNTER), counter);
+  const b = rt.spawn('b', new Protocol(COUNTER), counter);
+  rt.send(a, 'Inc', 40n); rt.send(a, 'Inc', 2n); rt.send(b, 'Inc', 1000n);
+  rt.send(a, 'Get'); rt.send(b, 'Get');
+  assert.strictEqual(rt.run(), 5);
+  const got = new Map();
+  for (let m; (m = rt.recv());) got.set(m.sender, codec.i64.dec(m.payload));
+  assert.deepStrictEqual([...got.entries()].sort(), [[a, 42n], [b, 1000n]].sort());
+  rt.close();
+});
+
+test('neutral type contract', () => {
+  const rt = new Runtime();
+  const a = rt.spawn('a', new Protocol(COUNTER), counter);
+  rejects(() => rt.sendRaw(a, 'Nope', []), Status.ATTO_E_PROTOCOL);
+  rejects(() => rt.sendRaw(a, 'Inc', [1, 2]), Status.ATTO_E_PAYLOAD);
+  const f = rt.spawn('f', new Protocol({ receives: { Flag: 'bool' } }), () => {});
+  rejects(() => rt.sendRaw(f, 'Flag', [2]), Status.ATTO_E_PAYLOAD);
+  rt.close();
+});
+
+test('guest fault is isolated, refunded and reported', () => {
+  const rt = new Runtime();
+  const a = rt.spawn('a', new Protocol(COUNTER), counter);
+  const before = rt.stats().reserved;
+  rt.send(a, 'Boom');
+  rt.run();
+  assert.strictEqual(rt.state(a), ActorState.FAILED);
+  assert.strictEqual(rt.recv(), null);
+  assert.strictEqual(rt.stats().reserved, before - 65536n);
+  assert.deepStrictEqual(rt.controls(), [{ actor: a, kind: Control.FAILED, detail: Status.ATTO_E_GUEST_FAULT }]);
+  rt.close();
+});
+
+test('admission denial', () => {
+  const rt = new Runtime({ tenantBudget: 100000 });
+  rt.spawn('a', new Protocol(COUNTER), counter, { maxHeap: 80000 });
+  rejects(() => rt.spawn('b', new Protocol(COUNTER), counter, { maxHeap: 80000 }), Status.ATTO_E_ADMISSION);
+  rt.close();
+});
+
+test('wake ticket from an async callback', async () => {
+  const rt = new Runtime();
+  let ticket;
+  const a = rt.spawn('w', new Protocol({ receives: { Start: 'unit', Done: 'i64' }, sends: { Value: 'i64' } }), (t) => {
+    if (t.type === 'Start') ticket = t.ticket();
+    else t.send(HOST, 'Value', t.value * 2n);
+  });
+  rt.send(a, 'Start');
+  rt.run();
+  await new Promise((r) => setTimeout(r, 1));   // background work outside the turn
+  ticket.wake('Done', 21n);
+  rejects(() => ticket.wake('Done', 1n), Status.ATTO_E_TICKET);
+  rt.run();
+  assert.strictEqual(codec.i64.dec(rt.recv().payload), 42n);
+  rt.close();
+});
+
+test('hot upgrade with rollback', () => {
+  const rt = new Runtime();
+  const a = rt.spawn('a', new Protocol(COUNTER), counter);
+  rt.send(a, 'Inc', 5n); rt.run();
+  const v2 = () => new Protocol({ receives: { Get: 'unit' }, sends: { Value: 'f64' }, stateVersion: 2,
+    fields: { count: ['i64', 0], avg: ['f64', 8] } });
+  rt.upgrade(a, v2(), (t) => { t.setI64('count', 999n); throw new Error('migration bug'); });
+  rt.run();
+  rt.send(a, 'Get'); rt.run();
+  assert.strictEqual(codec.i64.dec(rt.recv().payload), 5n);
+  rt.upgrade(a, v2(), (t) => {
+    if (t.isMigration) t.setF64('avg', Number(t.getI64('count')) / 2);
+    else t.reply('Value', t.getF64('avg'));
+  });
+  rt.run(); rt.send(a, 'Get'); rt.run();
+  assert.strictEqual(codec.f64.dec(rt.recv().payload), 2.5);
+  assert.deepStrictEqual(rt.controls().map((c) => c.kind), [Control.ROLLED_BACK, Control.UPGRADED]);
+  rt.close();
+});
+
+test('.attoabi descriptor', () => {
+  const rt = new Runtime();
+  const a = rt.spawn('counter', new Protocol(COUNTER), counter);
+  const j = JSON.parse(rt.abiJson(a));
+  assert.strictEqual(j.substrate, 'node');
+  assert.strictEqual(j.guest_language, 'javascript');
+  assert.strictEqual(j.receives.Inc, 'i64');
+  rt.close();
+});

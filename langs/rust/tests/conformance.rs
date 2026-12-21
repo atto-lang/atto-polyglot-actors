@@ -1,0 +1,124 @@
+//! Conformance scenario for the Rust binding (mirrors src/tests/test_core.c).
+use atto_actors::*;
+use std::sync::{Arc, Mutex};
+
+fn counter_proto() -> Protocol {
+    Protocol::new().unwrap()
+        .receives("Inc", "i64").unwrap().receives("Get", "unit").unwrap().receives("Boom", "unit").unwrap()
+        .sends("Value", "i64").unwrap().state(1).unwrap().field("count", "i64", 0).unwrap()
+}
+
+fn counter(t: &mut Turn) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    match t.ty.as_str() {
+        "Inc" => { let v = t.get_i64("count")? + t.value()?.as_i64().unwrap(); t.set_i64("count", v)?; }
+        "Get" => { let v = t.get_i64("count")?; t.reply("Value", Value::I64(v))?; }
+        "Boom" => { t.reply("Value", Value::I64(-1))?; panic!("guest bug"); }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn i64_of(m: &Message) -> i64 { i64::from_le_bytes(m.payload.clone().try_into().unwrap()) }
+
+#[test]
+fn roundtrip_and_isolation() {
+    let mut rt = Runtime::new("native", 64 << 20).unwrap();
+    let a = rt.spawn("a", counter_proto(), 65536, counter).unwrap();
+    let b = rt.spawn("b", counter_proto(), 65536, counter).unwrap();
+    rt.send(a, "Inc", Value::I64(40)).unwrap();
+    rt.send(a, "Inc", Value::I64(2)).unwrap();
+    rt.send(b, "Inc", Value::I64(1000)).unwrap();
+    rt.send(a, "Get", Value::Unit).unwrap();
+    rt.send(b, "Get", Value::Unit).unwrap();
+    assert_eq!(rt.run().unwrap(), 5);
+    let mut got = std::collections::HashMap::new();
+    while let Some(m) = rt.recv().unwrap() { got.insert(m.sender, i64_of(&m)); }
+    assert_eq!(got, [(a, 42), (b, 1000)].into_iter().collect());
+}
+
+#[test]
+fn neutral_type_contract() {
+    let mut rt = Runtime::new("native", 64 << 20).unwrap();
+    let a = rt.spawn("a", counter_proto(), 65536, counter).unwrap();
+    assert_eq!(rt.send_raw(a, "Nope", &[]).unwrap_err().status, status::PROTOCOL);
+    assert_eq!(rt.send_raw(a, "Inc", &[1, 2]).unwrap_err().status, status::PAYLOAD);
+    let f = rt.spawn("f", Protocol::new().unwrap().receives("Flag", "bool").unwrap(), 64, |_| Ok(())).unwrap();
+    assert_eq!(rt.send_raw(f, "Flag", &[2]).unwrap_err().status, status::PAYLOAD);
+}
+
+#[test]
+fn panic_is_a_contained_guest_fault() {
+    std::panic::set_hook(Box::new(|_| {})); // keep test output quiet
+    let mut rt = Runtime::new("native", 64 << 20).unwrap();
+    let a = rt.spawn("a", counter_proto(), 65536, counter).unwrap();
+    let before = rt.stats().unwrap().0;
+    rt.send(a, "Boom", Value::Unit).unwrap();
+    rt.run().unwrap();
+    assert_eq!(rt.state(a).unwrap(), actor_state::FAILED);
+    assert_eq!(rt.recv().unwrap(), None);
+    assert_eq!(rt.stats().unwrap().0, before - 65536);
+    assert_eq!(rt.controls(), vec![Control { actor: a, kind: control::FAILED, detail: status::GUEST_FAULT }]);
+}
+
+#[test]
+fn admission() {
+    let mut rt = Runtime::new("native", 100_000).unwrap();
+    rt.spawn("a", counter_proto(), 80_000, counter).unwrap();
+    assert_eq!(rt.spawn("b", counter_proto(), 80_000, counter).unwrap_err().status, status::ADMISSION);
+}
+
+#[test]
+fn wake_ticket_from_thread() {
+    let mut rt = Runtime::new("native", 64 << 20).unwrap();
+    let slot: Arc<Mutex<Option<Ticket>>> = Arc::default();
+    let s2 = Arc::clone(&slot);
+    let proto = Protocol::new().unwrap().receives("Start", "unit").unwrap().receives("Done", "i64").unwrap()
+        .sends("Value", "i64").unwrap();
+    let a = rt.spawn("w", proto, 4096, move |t| {
+        if t.ty == "Start" { *s2.lock().unwrap() = Some(t.ticket()?); }
+        else { let v = t.value()?.as_i64().unwrap(); t.send(HOST, "Value", Value::I64(v * 2))?; }
+        Ok(())
+    }).unwrap();
+    rt.send(a, "Start", Value::Unit).unwrap();
+    rt.run().unwrap();
+    let ticket = slot.lock().unwrap().take().unwrap();
+    let ticket = std::thread::spawn(move || { ticket.wake("Done", Value::I64(21)).unwrap(); ticket }).join().unwrap();
+    assert_eq!(ticket.wake("Done", Value::I64(1)).unwrap_err().status, status::TICKET);
+    rt.run().unwrap();
+    assert_eq!(i64_of(&rt.recv().unwrap().unwrap()), 42);
+}
+
+#[test]
+fn hot_upgrade_with_rollback() {
+    let mut rt = Runtime::new("native", 64 << 20).unwrap();
+    let a = rt.spawn("a", counter_proto(), 65536, counter).unwrap();
+    rt.send(a, "Inc", Value::I64(5)).unwrap();
+    rt.run().unwrap();
+    let v2 = || Protocol::new().unwrap().receives("Get", "unit").unwrap().sends("Value", "f64").unwrap()
+        .state(2).unwrap().field("count", "i64", 0).unwrap().field("avg", "f64", 8).unwrap();
+    rt.upgrade(a, v2(), |t| { t.set_i64("count", 999)?; Err("migration bug".into()) }).unwrap();
+    rt.run().unwrap();
+    rt.send(a, "Get", Value::Unit).unwrap();
+    rt.run().unwrap();
+    assert_eq!(i64_of(&rt.recv().unwrap().unwrap()), 5);
+    rt.upgrade(a, v2(), |t| {
+        if t.is_migration() { let c = t.get_i64("count")?; t.set_f64("avg", c as f64 / 2.0)?; }
+        else { let v = t.get_f64("avg")?; t.reply("Value", Value::F64(v))?; }
+        Ok(())
+    }).unwrap();
+    rt.run().unwrap();
+    rt.send(a, "Get", Value::Unit).unwrap();
+    rt.run().unwrap();
+    let m = rt.recv().unwrap().unwrap();
+    assert_eq!(Value::decode("f64", &m.payload).unwrap(), Value::F64(2.5));
+    let kinds: Vec<i32> = rt.controls().iter().map(|c| c.kind).collect();
+    assert_eq!(kinds, vec![control::ROLLED_BACK, control::UPGRADED]);
+}
+
+#[test]
+fn attoabi_descriptor() {
+    let mut rt = Runtime::new("native", 64 << 20).unwrap();
+    let a = rt.spawn("counter", counter_proto(), 65536, counter).unwrap();
+    let j = rt.abi_json(a).unwrap();
+    assert!(j.contains("\"guest_language\":\"rust\""), "{j}");
+}

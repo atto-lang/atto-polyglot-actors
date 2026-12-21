@@ -1,63 +1,143 @@
 # atto-polyglot-actors
 
-A native C undergirding library plus per-language bindings that let an atto
-actor host other languages inside the actor heap. Implements the ABI proposed
-in [`atto-spec/language/actor-language-host-abi-v1.md`](https://github.com/atto-lang/atto-spec/pull/927).
+Write atto actors in languages other than AttoLang. A small native core in C
+implements the language-neutral actor host ABI, and thin bindings let Python,
+Node.js, Ruby, Java, Rust, .NET, PHP, Erlang and Go actors run against it with
+the same guarantees as compiled AttoLang actors.
 
-## Layout
+This implements the **candidate** contract in
+[actor-language-host-abi-v1](https://github.com/atto-lang/atto-spec/blob/main/language/actor-language-host-abi-v1.md)
+§4 ("foreign-language actors"), under the rules of
+[ffi-boundary-v1](https://github.com/atto-lang/atto-spec/blob/main/language/ffi-boundary-v1.md).
+It is a reference host, not conformance certification of any atto backend.
 
-- `src/` — the C core:
-  - `include/atto/abi.h` — the ABI authority (16-byte `atto_value_t`,
-    fail-closed accessors, actor vtables, console host).
-  - `atto_value.c` — value constructors/accessors.
-  - `atto_host_console.c` — synchronous console host with a fixed 256-slot
-    actor registry (stands in for the real chapter-27 TenantVM host until
-    backends land).
-- `tests/` — C conformance tests (`ctest`).
-- `langs/` — per-language bindings; each spawns an echo actor over the ABI:
-  | language | linkage | status |
-  |----------|---------|--------|
-  | python   | ctypes (dlopen shared lib) | tested |
-  | nodejs   | N-API (static link)        | source, build pending |
-  | ruby     | C extension (static link)  | tested |
-  | erlang   | NIF (static link)          | tested |
-  | rust     | cargo + cc (static link)   | pending |
-  | java     | JNI                        | source-only (no runtime on this machine) |
-  | php      | ext skeleton               | source-only (no runtime on this machine) |
-
-## Build & test
-
-```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
-cmake --build build
-ctest --test-dir build          # C core conformance
+```
+atto-polyglot-actors/
+├── src/                      # the native core: one C11 file, no dependencies
+│   ├── include/atto/actor.h  #   the C ABI every binding links against
+│   ├── include/atto/actor.hpp#   header-only C++17 RAII layer
+│   ├── actor.c
+│   └── tests/                #   C + C++ conformance suites (also run under ASan/UBSan)
+├── langs/
+│   ├── python/   ctypes                     (no compile step)
+│   ├── nodejs/   N-API addon                (src/addon.c)
+│   ├── ruby/     Fiddle                     (no compile step)
+│   ├── java/     java.lang.foreign (FFM)    (no JNI glue, JDK 22+)
+│   ├── rust/     extern "C" + build.rs      (no crate dependencies)
+│   ├── dotnet/   LibraryImport P/Invoke     (NativeAOT-safe; C#, F#, VB)
+│   ├── php/      ext-ffi                    (no compile step)
+│   ├── erlang/   NIF                        (c_src/atto_actors_nif.c)
+│   └── go/       cgo                        (compiles the core in-package)
+├── docs/ABI.md               # the contract, clause by clause
+└── scripts/                  # test-langs.sh, check-ffi-headers.sh
 ```
 
-### Per-language demos
+## Why a C core under everything
+
+Every language here can call a C ABI, and none of them can share an actor
+heap, protocol checker or scheduler with each other unless one exists below
+them all. So the core is the only implementation of the contract:
+
+- **Protocol**: `receives`/`sends` with neutral payload kinds (`unit`, `bool`,
+  `i64`, `f64`, `utf8`, `bytes`), checked on every send. A bool byte of `2`, a
+  4-byte `i64`, an overlong UTF-8 sequence or an undeclared type is rejected by
+  the core, not by the binding.
+- **State schema**: declared fields live at fixed offsets in an actor-private
+  heap, addressed by `Offset32`, charged to `maxHeapBytes`, scrubbed on retirement.
+  Heap access is copy-only and turn-scoped: no pointer into a heap ever crosses the ABI.
+- **Admission**: each actor's budget is reserved against the tenant budget at
+  spawn; over-budget spawns fail with `ATTO_E_ADMISSION` and admit nothing.
+- **Faults**: a turn ends with an outcome. A guest-language exception or panic
+  becomes `ATTO_E_GUEST_FAULT`. The actor fails, its staged sends are discarded,
+  its heap is scrubbed, its budget is refunded exactly once, and a supervisor
+  CONTROL notice is queued. Nothing unwinds across the boundary.
+- **No upcalls**: the runtime never calls into guest code. Bindings *pull* turns
+  (`atto_next_turn`) and run handlers in their own language on their own
+  thread. That avoids reentrancy and GIL/scheduler hazards, and matches
+  ffi-boundary v1's "callbacks unsupported" rule.
+- **Wake tickets**: background work (threads, timers, I/O callbacks, BEAM
+  processes) resumes an actor only by one-shot mail, never by touching its heap.
+- **Hot upgrade**: the next turn after `atto_actor_upgrade` is a MIGRATE turn,
+  which runs before any queued mail. Commit dead-letters mail the new protocol
+  can't accept. Failure restores the heap byte-for-byte, and the bindings also
+  restore the previous handler.
+- **`.attoabi`**: `atto_actor_abi_json` emits the machine-readable descriptor
+  with the language-host profile (substrate, guest language, quota, protocol,
+  state schema).
+
+## Quick start
 
 ```sh
-# python (from langs/python)
-python3 demo.py
-
-# ruby (from langs/ruby)
-ruby ext/extconf.rb && make -f Makefile && ruby demo.rb
-
-# erlang (from langs/erlang)
-make demo
+make            # build/libatto_actor.{a,so|dylib}
+make test       # C + C++ conformance
+make test-asan  # same suite under AddressSanitizer + UBSan
+make test-langs # every binding whose toolchain is installed
 ```
 
-## ABI summary
+A counter actor in Python:
 
-- `atto_value_t` is a true 16-byte POD: `tag(1) + 3 pad + uint32 len +
-  union{bool/i64/f64/const void*/uint64 pid}`. STRING/LIST/MAP carry
-  byte/element counts in `len` and the backing pointer in `u.ptr`.
-- Collections are **borrowed views**: `bool atto_as_list(const atto_value_t*,
-  atto_list_t* out)` and `atto_as_map` fail closed; the backing storage is
-  owned by the sender and must outlive the message turn.
-- `on_message` is out-param style (`void (*on_message)(void* ctx, uint64_t
-  actor, atto_value_t msg, atto_value_t* out)`) — forced by CPython
-  gh-49960 (ctypes callbacks cannot return a struct before 3.16) and applied
-  uniformly across the header, host, tests, and bindings.
+```python
+import atto_actors as atto
 
-Status: scaffold implementing the PROPOSAL spec; not yet compiler-verified
-against the real atto runtime.
+def counter(t):
+    if t.type == "Inc":
+        t.set_i64("count", t.get_i64("count") + t.value)
+    elif t.type == "Get":
+        t.reply("Value", t.get_i64("count"))
+
+with atto.Runtime() as rt:
+    proto = atto.Protocol(receives={"Inc": "i64", "Get": "unit"},
+                          sends={"Value": "i64"},
+                          fields={"count": ("i64", 0)})
+    c = rt.spawn("counter", proto, counter)
+    rt.send(c, "Inc", 41); rt.send(c, "Inc", 1); rt.send(c, "Get")
+    rt.run()
+    sender, type_, payload = rt.recv()      # (c, "Value", 8 bytes)
+    print(atto.dec_i64(payload))
+```
+
+The same actor looks the same in every binding: `spawn(name, protocol, handler)`,
+`send`, `run`, `recv`, `controls`, `upgrade`, and inside a handler `type`,
+`value`, `reply`/`send`, `get_*`/`set_*` on declared fields, and `ticket`.
+
+## Status
+
+Each binding runs the same conformance scenario: round trip, heap isolation at
+the same offset, neutral-type negatives, guest fault containment with refund,
+admission denial, a wake ticket from another thread/goroutine/process, hot
+upgrade with rollback, and the `.attoabi` descriptor.
+
+| Binding | Mechanism | Verified locally | CI |
+| --- | --- | --- | --- |
+| C / C++ | direct | yes (`-Werror`, ASan/UBSan, CMake) | ubuntu + macos |
+| Python | ctypes | yes (3.9) | 3.12 |
+| Node.js | N-API | yes (24) | 22 |
+| Ruby | Fiddle | yes (2.6) | 3.3 |
+| Java | FFM | yes (25) | 25 |
+| Rust | extern "C" | yes (1.100) | stable |
+| .NET | LibraryImport | yes (net11) | net8 |
+| PHP | ext-ffi | **not yet run** | 8.3 |
+| Erlang | NIF | **not yet run** | OTP 27 |
+| Go | cgo | **not yet run** | 1.22 |
+
+What this does **not** claim: confinement of the embedded runtimes themselves
+(spec §2 rule 3: CPython/V8/JVM memory is not charged to `maxHeapBytes`; only
+actor heap state and ticket charges are), certification of any atto backend, or
+cross-backend `.attoabi` byte parity. See [docs/ABI.md](docs/ABI.md#gaps).
+
+### Console host demos
+
+CMake 3.20+ builds both the actor core and the separate console scaffold
+(`atto/abi.h`, `libatto_abi`). Run `cmake -S . -B build && cmake --build build`
+from the repository root, then `ctest --test-dir build` to test both.
+
+The default Node build uses only the actor core. To also run the synchronous
+console demo after the CMake build, run these commands in `langs/nodejs`
+with node-gyp installed. The console registry is process-global and intended
+for a single Node environment without worker threads.
+
+```sh
+npm install --no-save --ignore-scripts node-addon-api@8
+GYP_DEFINES=with_console_abi=1 node-gyp rebuild
+node demo.js
+```

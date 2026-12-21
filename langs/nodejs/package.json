@@ -1,0 +1,13 @@
+{
+  "name": "@atto-lang/polyglot-actors",
+  "version": "0.1.0",
+  "description": "Node.js binding for the atto actor host ABI v1 (candidate)",
+  "main": "index.js",
+  "scripts": {
+    "build": "./build.sh",
+    "install": "node-gyp rebuild",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": { "node": ">=18" },
+  "gypfile": true
+}

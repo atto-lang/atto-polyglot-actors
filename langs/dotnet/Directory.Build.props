@@ -1,0 +1,6 @@
+<Project>
+  <!-- Library + tests target net8.0 (LTS). Override with AttoTfm=net11.0 (env or -p) when only a newer runtime is installed. -->
+  <PropertyGroup>
+    <AttoTfm Condition="'$(AttoTfm)' == ''">net8.0</AttoTfm>
+  </PropertyGroup>
+</Project>

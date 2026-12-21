@@ -1,0 +1,109 @@
+%% Conformance scenario for the Erlang binding (mirrors src/tests/test_core.c).
+-module(atto_actors_tests).
+-include_lib("eunit/include/eunit.hrl").
+
+counter_proto() ->
+    atto_actors:protocol(#{receives => #{'Inc' => i64, 'Get' => unit, 'Boom' => unit},
+                           sends => #{'Value' => i64}, fields => #{count => {i64, 0}}}).
+
+counter(T = #{type := <<"Inc">>}) -> atto_actors:set_i64(T, count, atto_actors:get_i64(T, count) + atto_actors:value(T));
+counter(T = #{type := <<"Get">>}) -> atto_actors:reply(T, <<"Value">>, atto_actors:get_i64(T, count));
+counter(T = #{type := <<"Boom">>}) -> atto_actors:reply(T, <<"Value">>, -1), error(guest_bug).
+
+i64({_, _, P}) -> atto_actors:decode(<<"i64">>, P).
+
+drain(Rt, Acc) ->
+    case atto_actors:recv(Rt) of
+        idle -> Acc;
+        {S, _, _} = M -> drain(Rt, Acc#{S => i64(M)})
+    end.
+
+roundtrip_and_isolation_test() ->
+    Rt0 = atto_actors:new(),
+    {A, Rt1} = atto_actors:spawn(Rt0, <<"a">>, counter_proto(), fun counter/1),
+    {B, Rt2} = atto_actors:spawn(Rt1, <<"b">>, counter_proto(), fun counter/1),
+    atto_actors:send(Rt2, A, <<"Inc">>, 40), atto_actors:send(Rt2, A, <<"Inc">>, 2),
+    atto_actors:send(Rt2, B, <<"Inc">>, 1000),
+    atto_actors:send(Rt2, A, <<"Get">>, undefined), atto_actors:send(Rt2, B, <<"Get">>, undefined),
+    {5, Rt3} = atto_actors:run(Rt2),
+    ?assertEqual(#{A => 42, B => 1000}, drain(Rt3, #{})),
+    atto_actors:close(Rt3).
+
+neutral_type_contract_test() ->
+    Rt0 = atto_actors:new(),
+    {A, Rt1} = atto_actors:spawn(Rt0, <<"a">>, counter_proto(), fun counter/1),
+    ?assertError({atto, protocol, _}, atto_actors:send_raw(Rt1, A, <<"Nope">>, <<>>)),
+    ?assertError({atto, payload, _}, atto_actors:send_raw(Rt1, A, <<"Inc">>, <<1, 2>>)),
+    {F, Rt2} = atto_actors:spawn(Rt1, <<"f">>, atto_actors:protocol(#{receives => #{'Flag' => bool}}), fun(_) -> ok end),
+    ?assertError({atto, payload, _}, atto_actors:send_raw(Rt2, F, <<"Flag">>, <<2>>)),
+    atto_actors:close(Rt2).
+
+guest_fault_isolated_test() ->
+    Rt0 = atto_actors:new(),
+    {A, Rt1} = atto_actors:spawn(Rt0, <<"a">>, counter_proto(), fun counter/1),
+    #{reserved := Before} = atto_actors:stats(Rt1),
+    atto_actors:send(Rt1, A, <<"Boom">>, undefined),
+    {1, Rt2} = atto_actors:run(Rt1),
+    ?assertEqual(failed, atto_actors:state(Rt2, A)),
+    ?assertEqual(idle, atto_actors:recv(Rt2)),
+    ?assertMatch(#{reserved := R} when R =:= Before - 65536, atto_actors:stats(Rt2)),
+    ?assertEqual([{A, failed, guest_fault}], atto_actors:controls(Rt2)),
+    atto_actors:close(Rt2).
+
+admission_test() ->
+    Rt0 = atto_actors:new(<<"beam">>, 100000),
+    {_, Rt1} = atto_actors:spawn(Rt0, <<"a">>, counter_proto(), fun counter/1, 80000),
+    ?assertError({atto, admission, _}, atto_actors:spawn(Rt1, <<"b">>, counter_proto(), fun counter/1, 80000)),
+    atto_actors:close(Rt1).
+
+wake_ticket_from_process_test() ->
+    Rt0 = atto_actors:new(),
+    Self = self(),
+    P = atto_actors:protocol(#{receives => #{'Start' => unit, 'Done' => i64}, sends => #{'Value' => i64}}),
+    {A, Rt1} = atto_actors:spawn(Rt0, <<"w">>, P, fun
+        (T = #{type := <<"Start">>}) -> Self ! {ticket, atto_actors:ticket(T)};
+        (T) -> atto_actors:send(T, 0, <<"Value">>, atto_actors:value(T) * 2)
+    end),
+    atto_actors:send(Rt1, A, <<"Start">>, undefined),
+    {1, Rt2} = atto_actors:run(Rt1),
+    Ticket = receive {ticket, K} -> K after 1000 -> error(no_ticket) end,
+    {Pid, Ref} = erlang:spawn_monitor(fun() -> ok = atto_actors:wake(Ticket, <<"Done">>, 21) end),
+    receive {'DOWN', Ref, process, Pid, normal} -> ok after 1000 -> error(waker) end,
+    ?assertError({atto, ticket, _}, atto_actors:wake(Ticket, <<"Done">>, 1)),
+    {1, Rt3} = atto_actors:run(Rt2),
+    ?assertEqual(42, i64(atto_actors:recv(Rt3))),
+    atto_actors:close(Rt3).
+
+hot_upgrade_with_rollback_test() ->
+    Rt0 = atto_actors:new(),
+    {A, Rt1} = atto_actors:spawn(Rt0, <<"a">>, counter_proto(), fun counter/1),
+    atto_actors:send(Rt1, A, <<"Inc">>, 5),
+    {1, Rt2} = atto_actors:run(Rt1),
+    V2 = fun() -> atto_actors:protocol(#{receives => #{'Get' => unit}, sends => #{'Value' => f64}, state => 2,
+                                         fields => #{count => {i64, 0}, avg => {f64, 8}}}) end,
+    Rt3 = atto_actors:upgrade(Rt2, A, V2(), fun(T) -> atto_actors:set_i64(T, count, 999), error(migration_bug) end),
+    {1, Rt4} = atto_actors:run(Rt3),
+    atto_actors:send(Rt4, A, <<"Get">>, undefined),
+    {1, Rt5} = atto_actors:run(Rt4),
+    ?assertEqual(5, i64(atto_actors:recv(Rt5))),
+    Rt6 = atto_actors:upgrade(Rt5, A, V2(), fun(T) ->
+        case atto_actors:is_migration(T) of
+            true -> atto_actors:set_f64(T, avg, atto_actors:get_i64(T, count) / 2);
+            false -> atto_actors:reply(T, <<"Value">>, atto_actors:get_f64(T, avg))
+        end
+    end),
+    {1, Rt7} = atto_actors:run(Rt6),
+    atto_actors:send(Rt7, A, <<"Get">>, undefined),
+    {1, Rt8} = atto_actors:run(Rt7),
+    {_, _, P} = atto_actors:recv(Rt8),
+    ?assertEqual(2.5, atto_actors:decode(<<"f64">>, P)),
+    ?assertEqual([rolled_back, upgraded], [K || {_, K, _} <- atto_actors:controls(Rt8)]),
+    atto_actors:close(Rt8).
+
+attoabi_descriptor_test() ->
+    Rt0 = atto_actors:new(),
+    {A, Rt1} = atto_actors:spawn(Rt0, <<"counter">>, counter_proto(), fun counter/1),
+    J = atto_actors:abi_json(Rt1, A),
+    ?assertNotEqual(nomatch, binary:match(J, <<"\"substrate\":\"beam\"">>)),
+    ?assertNotEqual(nomatch, binary:match(J, <<"\"guest_language\":\"erlang\"">>)),
+    atto_actors:close(Rt1).

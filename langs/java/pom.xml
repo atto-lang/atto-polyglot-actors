@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>io.github.atto-lang</groupId>
+  <artifactId>atto-polyglot-actors</artifactId>
+  <version>0.1.0</version>
+  <name>atto polyglot actors (Java, FFM)</name>
+  <description>Java binding for the atto actor host ABI v1 (candidate), via java.lang.foreign</description>
+  <properties>
+    <maven.compiler.release>22</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+  </properties>
+  <!-- Tests are a dependency-free main(): run ./test.sh (JDK only). -->
+</project>

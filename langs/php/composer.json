@@ -1,0 +1,8 @@
+{
+    "name": "atto-lang/polyglot-actors",
+    "description": "PHP binding for the atto actor host ABI v1 (candidate), via ext-ffi",
+    "type": "library",
+    "require": { "php": ">=8.1", "ext-ffi": "*" },
+    "autoload": { "files": ["src/AttoActors.php"] },
+    "scripts": { "test": "php -d ffi.enable=1 tests/conformance.php" }
+}

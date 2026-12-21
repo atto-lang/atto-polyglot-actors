@@ -1,0 +1,1180 @@
+/*
+ * actor.c — reference native implementation of atto/actor.h (ABI v1 candidate).
+ *
+ * Design notes
+ *   - One mutex per system guards everything. Correct first; sharding later.
+ *   - Actors live in slots. Ids carry (slot+1, generation); a reused slot bumps
+ *     the generation so old ids fail with ATTO_E_STALE. A generation that would
+ *     wrap retires the slot permanently (no ABA).
+ *   - Each actor owns a private heap: a byte arena committed on demand up to
+ *     max_heap_bytes, addressed by Offset32. It is scrubbed before it is freed.
+ *   - Turns are pulled by bindings (atto_next_turn); the runtime never calls
+ *     guest code. Sends inside a turn are staged and published on ATTO_OK only.
+ */
+#define ATTO_ACTOR_BUILD 1
+#include "atto/actor.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
+#  include <windows.h>
+typedef SRWLOCK atto_mutex;
+#  define MUTEX_INIT(m)    InitializeSRWLock(m)
+#  define MUTEX_LOCK(m)    AcquireSRWLockExclusive(m)
+#  define MUTEX_UNLOCK(m)  ReleaseSRWLockExclusive(m)
+#  define MUTEX_DESTROY(m) ((void)0)
+#else
+#  include <pthread.h>
+typedef pthread_mutex_t atto_mutex;
+#  define MUTEX_INIT(m)    pthread_mutex_init((m), NULL)
+#  define MUTEX_LOCK(m)    pthread_mutex_lock(m)
+#  define MUTEX_UNLOCK(m)  pthread_mutex_unlock(m)
+#  define MUTEX_DESTROY(m) pthread_mutex_destroy(m)
+#endif
+
+#define DEFAULT_MAILBOX   1024u
+#define MAX_SLOTS         ((1u << 24) - 1u)
+#define REUSE_THRESHOLD   4096u          /* keep tombstones observable until this many slots */
+#define MAX_TYPE_NAME     128u
+#define MAX_LABEL         256u
+#define TURN_SEQ_MASK     ((((uint64_t)1) << 40) - 1u)
+
+/* ------------------------------------------------------------------ utils */
+
+static void scrub(void *p, size_t n) {
+    volatile uint8_t *v = (volatile uint8_t *)p;
+    while (n--) *v++ = 0;
+}
+
+static char *dupstr(const char *s) {
+    size_t n = strlen(s) + 1;
+    char *d = (char *)malloc(n);
+    if (d) memcpy(d, s, n);
+    return d;
+}
+
+static int utf8_valid(const uint8_t *s, uint32_t n) {
+    uint32_t i = 0;
+    while (i < n) {
+        uint8_t c = s[i];
+        uint32_t need; uint32_t cp;
+        if (c < 0x80) { i++; continue; }
+        else if ((c & 0xE0) == 0xC0) { need = 1; cp = c & 0x1F; }
+        else if ((c & 0xF0) == 0xE0) { need = 2; cp = c & 0x0F; }
+        else if ((c & 0xF8) == 0xF0) { need = 3; cp = c & 0x07; }
+        else return 0;
+        if ((uint64_t)i + need >= (uint64_t)n) return 0; /* truncated sequence */
+        for (uint32_t k = 1; k <= need; k++) {
+            if ((s[i + k] & 0xC0) != 0x80) return 0;
+            cp = (cp << 6) | (s[i + k] & 0x3F);
+        }
+        if ((need == 1 && cp < 0x80) || (need == 2 && cp < 0x800) || (need == 3 && cp < 0x10000)) return 0;
+        if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
+        i += need + 1;
+    }
+    return 1;
+}
+
+static int label_valid(const char *s) {
+    if (!s) return 0;
+    size_t n = strlen(s);
+    return n > 0 && n <= MAX_LABEL && utf8_valid((const uint8_t *)s, (uint32_t)n);
+}
+
+static int ident_valid(const char *s) {
+    if (!s || !*s) return 0;
+    size_t n = strlen(s);
+    if (n > MAX_TYPE_NAME) return 0;
+    char c = s[0];
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_')) return 0;
+    for (size_t i = 1; i < n; i++) {
+        c = s[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.'))
+            return 0;
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------ scalar interchange */
+
+void atto_encode_i64(int64_t value, uint8_t out[8]) {
+    uint64_t u = (uint64_t)value;
+    for (int i = 0; i < 8; i++) out[i] = (uint8_t)(u >> (8 * i));
+}
+
+int64_t atto_decode_i64(const uint8_t in[8]) {
+    uint64_t u = 0;
+    for (int i = 0; i < 8; i++) u |= (uint64_t)in[i] << (8 * i);
+    return (int64_t)u;
+}
+
+static uint64_t f64_bits(double v) {
+    uint64_t u;
+    memcpy(&u, &v, 8);
+    if ((u & 0x7ff0000000000000ull) == 0x7ff0000000000000ull && (u & 0x000fffffffffffffull))
+        u = 0x7ff8000000000000ull; /* canonical NaN */
+    return u;
+}
+
+void atto_encode_f64(double value, uint8_t out[8]) {
+    uint64_t u = f64_bits(value);
+    for (int i = 0; i < 8; i++) out[i] = (uint8_t)(u >> (8 * i));
+}
+
+double atto_decode_f64(const uint8_t in[8]) {
+    uint64_t u = 0;
+    for (int i = 0; i < 8; i++) u |= (uint64_t)in[i] << (8 * i);
+    if ((u & 0x7ff0000000000000ull) == 0x7ff0000000000000ull && (u & 0x000fffffffffffffull))
+        u = 0x7ff8000000000000ull;
+    double d;
+    memcpy(&d, &u, 8);
+    return d;
+}
+
+/* ------------------------------------------------------------------ status */
+
+const char *atto_status_name(atto_status s) {
+    switch (s) {
+    case ATTO_OK: return "ATTO_OK";
+    case ATTO_IDLE: return "ATTO_IDLE";
+    case ATTO_E_INVALID_ARG: return "ATTO_E_INVALID_ARG";
+    case ATTO_E_ABI_MISMATCH: return "ATTO_E_ABI_MISMATCH";
+    case ATTO_E_NO_SUCH_ACTOR: return "ATTO_E_NO_SUCH_ACTOR";
+    case ATTO_E_STALE: return "ATTO_E_STALE";
+    case ATTO_E_NOT_IN_TURN: return "ATTO_E_NOT_IN_TURN";
+    case ATTO_E_PROTOCOL: return "ATTO_E_PROTOCOL";
+    case ATTO_E_PAYLOAD: return "ATTO_E_PAYLOAD";
+    case ATTO_E_BUDGET: return "ATTO_E_BUDGET";
+    case ATTO_E_ADMISSION: return "ATTO_E_ADMISSION";
+    case ATTO_E_BOUNDS: return "ATTO_E_BOUNDS";
+    case ATTO_E_MAILBOX_FULL: return "ATTO_E_MAILBOX_FULL";
+    case ATTO_E_BUFFER: return "ATTO_E_BUFFER";
+    case ATTO_E_TICKET: return "ATTO_E_TICKET";
+    case ATTO_E_STATE: return "ATTO_E_STATE";
+    case ATTO_E_GUEST_FAULT: return "ATTO_E_GUEST_FAULT";
+    case ATTO_E_NO_MEMORY: return "ATTO_E_NO_MEMORY";
+    default: return "ATTO_E_UNKNOWN";
+    }
+}
+
+uint32_t atto_abi_version(void) { return (ATTO_ABI_MAJOR << 16) | ATTO_ABI_MINOR; }
+
+/* ------------------------------------------------------------------ protocol */
+
+enum { K_UNIT, K_BOOL, K_I64, K_F64, K_UTF8, K_BYTES };
+static const char *const KIND_NAMES[] = {"unit", "bool", "i64", "f64", "utf8", "bytes"};
+
+static int kind_parse(const char *s) {
+    if (!s) return -1;
+    for (int i = 0; i < 6; i++) if (strcmp(s, KIND_NAMES[i]) == 0) return i;
+    return -1;
+}
+
+typedef struct { char *name; int kind; } entry_t;
+typedef struct { char *name; int kind; uint32_t offset; } field_t;
+
+typedef struct { entry_t *v; uint32_t n, cap; } entries_t;
+
+struct atto_protocol {
+    entries_t recv, send;
+    uint32_t schema_version;
+    field_t *fields;
+    uint32_t nfields, capfields;
+};
+
+static const entry_t *entries_find(const entries_t *e, const char *name) {
+    for (uint32_t i = 0; i < e->n; i++) if (strcmp(e->v[i].name, name) == 0) return &e->v[i];
+    return NULL;
+}
+
+static atto_status entries_add(entries_t *e, const char *name, int kind) {
+    if (entries_find(e, name)) return ATTO_E_INVALID_ARG;
+    if (e->n == e->cap) {
+        uint32_t nc = e->cap ? e->cap * 2 : 4;
+        entry_t *nv = (entry_t *)realloc(e->v, nc * sizeof(entry_t));
+        if (!nv) return ATTO_E_NO_MEMORY;
+        e->v = nv; e->cap = nc;
+    }
+    char *d = dupstr(name);
+    if (!d) return ATTO_E_NO_MEMORY;
+    e->v[e->n].name = d;
+    e->v[e->n].kind = kind;
+    e->n++;
+    return ATTO_OK;
+}
+
+static void entries_free(entries_t *e) {
+    for (uint32_t i = 0; i < e->n; i++) free(e->v[i].name);
+    free(e->v);
+    e->v = NULL; e->n = e->cap = 0;
+}
+
+atto_status atto_protocol_create(atto_protocol **out) {
+    if (!out) return ATTO_E_INVALID_ARG;
+    atto_protocol *p = (atto_protocol *)calloc(1, sizeof *p);
+    if (!p) return ATTO_E_NO_MEMORY;
+    p->schema_version = 1;
+    *out = p;
+    return ATTO_OK;
+}
+
+void atto_protocol_destroy(atto_protocol *p) {
+    if (!p) return;
+    entries_free(&p->recv);
+    entries_free(&p->send);
+    for (uint32_t i = 0; i < p->nfields; i++) free(p->fields[i].name);
+    free(p->fields);
+    free(p);
+}
+
+static atto_status protocol_entry(entries_t *e, const char *type, const char *kind) {
+    if (!ident_valid(type)) return ATTO_E_INVALID_ARG;
+    int k = kind_parse(kind);
+    if (k < 0) return ATTO_E_INVALID_ARG;
+    return entries_add(e, type, k);
+}
+
+atto_status atto_protocol_receives(atto_protocol *p, const char *type, const char *kind) {
+    if (!p) return ATTO_E_INVALID_ARG;
+    return protocol_entry(&p->recv, type, kind);
+}
+
+atto_status atto_protocol_sends(atto_protocol *p, const char *type, const char *kind) {
+    if (!p) return ATTO_E_INVALID_ARG;
+    return protocol_entry(&p->send, type, kind);
+}
+
+atto_status atto_protocol_state(atto_protocol *p, uint32_t version) {
+    if (!p || version == 0) return ATTO_E_INVALID_ARG;
+    p->schema_version = version;
+    return ATTO_OK;
+}
+
+atto_status atto_protocol_field(atto_protocol *p, const char *name, const char *kind, uint32_t offset) {
+    if (!p || !ident_valid(name)) return ATTO_E_INVALID_ARG;
+    int k = kind_parse(kind);
+    if (k != K_BOOL && k != K_I64 && k != K_F64) return ATTO_E_INVALID_ARG;
+    if (offset % 8 != 0 || offset > UINT32_MAX - 8) return ATTO_E_INVALID_ARG;
+    for (uint32_t i = 0; i < p->nfields; i++) {
+        /* every field owns one 8-byte cell */
+        if (strcmp(p->fields[i].name, name) == 0 || p->fields[i].offset == offset) return ATTO_E_INVALID_ARG;
+    }
+    if (p->nfields == p->capfields) {
+        uint32_t nc = p->capfields ? p->capfields * 2 : 4;
+        field_t *nv = (field_t *)realloc(p->fields, nc * sizeof(field_t));
+        if (!nv) return ATTO_E_NO_MEMORY;
+        p->fields = nv; p->capfields = nc;
+    }
+    char *d = dupstr(name);
+    if (!d) return ATTO_E_NO_MEMORY;
+    p->fields[p->nfields].name = d;
+    p->fields[p->nfields].kind = k;
+    p->fields[p->nfields].offset = offset;
+    p->nfields++;
+    return ATTO_OK;
+}
+
+static uint64_t protocol_fields_end(const atto_protocol *p) {
+    uint64_t end = 0;
+    for (uint32_t i = 0; i < p->nfields; i++) {
+        uint64_t e = (uint64_t)p->fields[i].offset + 8;
+        if (e > end) end = e;
+    }
+    return end;
+}
+
+static atto_protocol *protocol_clone(const atto_protocol *src) {
+    atto_protocol *p;
+    if (atto_protocol_create(&p) != ATTO_OK) return NULL;
+    p->schema_version = src->schema_version;
+    for (uint32_t i = 0; i < src->recv.n; i++)
+        if (entries_add(&p->recv, src->recv.v[i].name, src->recv.v[i].kind) != ATTO_OK) goto fail;
+    for (uint32_t i = 0; i < src->send.n; i++)
+        if (entries_add(&p->send, src->send.v[i].name, src->send.v[i].kind) != ATTO_OK) goto fail;
+    for (uint32_t i = 0; i < src->nfields; i++)
+        if (atto_protocol_field(p, src->fields[i].name, KIND_NAMES[src->fields[i].kind], src->fields[i].offset) != ATTO_OK)
+            goto fail;
+    return p;
+fail:
+    atto_protocol_destroy(p);
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ messages */
+
+typedef struct msg {
+    struct msg *next;
+    char *type;
+    uint8_t *payload;
+    uint32_t len;
+    int kind;
+    atto_actor_id sender;
+    atto_actor_id to;
+} msg_t;
+
+typedef struct { msg_t *head, *tail; uint32_t count; } queue_t;
+
+static void msg_free(msg_t *m) {
+    if (!m) return;
+    free(m->type);
+    free(m->payload);
+    free(m);
+}
+
+static void q_push(queue_t *q, msg_t *m) {
+    m->next = NULL;
+    if (q->tail) q->tail->next = m; else q->head = m;
+    q->tail = m;
+    q->count++;
+}
+
+static msg_t *q_pop(queue_t *q) {
+    msg_t *m = q->head;
+    if (!m) return NULL;
+    q->head = m->next;
+    if (!q->head) q->tail = NULL;
+    q->count--;
+    m->next = NULL;
+    return m;
+}
+
+static atto_status payload_check(int kind, const uint8_t *payload, uint32_t len) {
+    if (len > 0 && !payload) return ATTO_E_INVALID_ARG;
+    switch (kind) {
+    case K_UNIT:  return len == 0 ? ATTO_OK : ATTO_E_PAYLOAD;
+    case K_BOOL:  return (len == 1 && (payload[0] == 0 || payload[0] == 1)) ? ATTO_OK : ATTO_E_PAYLOAD;
+    case K_I64:
+    case K_F64:   return len == 8 ? ATTO_OK : ATTO_E_PAYLOAD;
+    case K_UTF8:  return utf8_valid(payload, len) ? ATTO_OK : ATTO_E_PAYLOAD;
+    case K_BYTES: return ATTO_OK;
+    default:      return ATTO_E_PAYLOAD;
+    }
+}
+
+/* Copies type and payload; canonicalises f64 NaN. */
+static msg_t *msg_new(const char *type, int kind, const uint8_t *payload, uint32_t len,
+                      atto_actor_id sender, atto_actor_id to) {
+    msg_t *m = (msg_t *)calloc(1, sizeof *m);
+    if (!m) return NULL;
+    m->type = dupstr(type);
+    if (len) m->payload = (uint8_t *)malloc(len);
+    if (!m->type || (len && !m->payload)) { msg_free(m); return NULL; }
+    if (len) memcpy(m->payload, payload, len);
+    if (kind == K_F64) atto_encode_f64(atto_decode_f64(m->payload), m->payload);
+    m->len = len;
+    m->kind = kind;
+    m->sender = sender;
+    m->to = to;
+    return m;
+}
+
+/* ------------------------------------------------------------------ actors, tickets, system */
+
+typedef struct actor {
+    uint32_t generation;
+    int32_t state;            /* 0 = never used */
+    int retired;              /* resources released (tombstone) */
+    int reserved_held;        /* tenant reservation not yet refunded */
+    char *name, *lang;
+    atto_protocol *proto, *pending;
+    uint8_t *heap;
+    uint32_t heap_cap, heap_used;
+    uint64_t max_heap;
+    uint64_t ticket_charge;
+    queue_t mailbox;
+    uint32_t mailbox_capacity;
+    atto_turn_id turn;        /* 0 = not in a turn */
+    int turn_kind;
+    msg_t *turn_msg;
+    queue_t staged;
+    int stop_requested;
+    uint8_t *snap;
+    uint32_t snap_used;
+} actor_t;
+
+typedef struct {
+    uint32_t generation;
+    int live;
+    atto_actor_id actor;
+} ticket_t;
+
+typedef struct { atto_actor_id actor; int32_t kind, detail; } control_t;
+
+struct atto_system {
+    atto_mutex mu;
+    char *substrate;
+    uint64_t tenant_budget, reserved;
+    actor_t **slots;
+    uint32_t nslots, capslots;
+    uint32_t *free_slots;
+    uint32_t nfree, capfree;
+    uint32_t rr;
+    uint64_t turn_seq;
+    queue_t outbox;
+    control_t *controls;
+    uint32_t ctl_head, ctl_n, ctl_cap;
+    ticket_t *tickets;
+    uint32_t ntickets, captickets;
+    uint32_t *free_tickets;
+    uint32_t nfree_tickets, capfree_tickets;
+};
+
+static atto_actor_id make_id(uint32_t slot, uint32_t gen) { return ((uint64_t)(slot + 1) << 32) | gen; }
+
+static int push_u32(uint32_t **arr, uint32_t *n, uint32_t *cap, uint32_t v) {
+    if (*n == *cap) {
+        uint32_t nc = *cap ? *cap * 2 : 16;
+        uint32_t *na = (uint32_t *)realloc(*arr, nc * sizeof(uint32_t));
+        if (!na) return 0;
+        *arr = na; *cap = nc;
+    }
+    (*arr)[(*n)++] = v;
+    return 1;
+}
+
+static void control_push(atto_system *sys, atto_actor_id actor, int32_t kind, int32_t detail) {
+    if (sys->ctl_n == sys->ctl_cap) {
+        uint32_t nc = sys->ctl_cap ? sys->ctl_cap * 2 : 16;
+        control_t *nv = (control_t *)malloc(nc * sizeof(control_t));
+        if (!nv) return; /* notices are best-effort under OOM */
+        for (uint32_t i = 0; i < sys->ctl_n; i++) nv[i] = sys->controls[(sys->ctl_head + i) % sys->ctl_cap];
+        free(sys->controls);
+        sys->controls = nv; sys->ctl_cap = nc; sys->ctl_head = 0;
+    }
+    control_t *c = &sys->controls[(sys->ctl_head + sys->ctl_n) % sys->ctl_cap];
+    c->actor = actor; c->kind = kind; c->detail = detail;
+    sys->ctl_n++;
+}
+
+/* Live (non-retired) actor by id, or NULL with *err set. */
+static actor_t *actor_lookup(atto_system *sys, atto_actor_id id, atto_status *err, int allow_tombstone) {
+    uint64_t hi = id >> 32;
+    uint32_t gen = (uint32_t)id;
+    if (hi == 0 || hi > sys->nslots) { *err = ATTO_E_NO_SUCH_ACTOR; return NULL; }
+    actor_t *a = sys->slots[hi - 1];
+    if (a->state == 0 || a->generation != gen) { *err = ATTO_E_STALE; return NULL; }
+    if (a->retired && !allow_tombstone) { *err = ATTO_E_STALE; return NULL; }
+    return a;
+}
+
+static void heap_release(actor_t *a) {
+    if (a->heap) { scrub(a->heap, a->heap_cap); free(a->heap); }
+    if (a->snap) { scrub(a->snap, a->snap_used); free(a->snap); }
+    a->heap = NULL; a->heap_cap = a->heap_used = 0;
+    a->snap = NULL; a->snap_used = 0;
+}
+
+static void ticket_release(atto_system *sys, uint32_t idx) {
+    sys->tickets[idx].live = 0;
+    push_u32(&sys->free_tickets, &sys->nfree_tickets, &sys->capfree_tickets, idx);
+}
+
+/* Retire an incarnation: scrub, refund exactly once, revoke tickets, drop mail. */
+static void actor_retire(atto_system *sys, uint32_t slot, int32_t final_state, int32_t control_kind, int32_t detail) {
+    actor_t *a = sys->slots[slot];
+    if (a->retired) return;
+    atto_actor_id id = make_id(slot, a->generation);
+    a->state = final_state;
+    a->retired = 1;
+    heap_release(a);
+    if (a->reserved_held) { sys->reserved -= a->max_heap; a->reserved_held = 0; }
+    for (uint32_t i = 0; i < sys->ntickets; i++)
+        if (sys->tickets[i].live && sys->tickets[i].actor == id) ticket_release(sys, i);
+    a->ticket_charge = 0;
+    msg_t *m;
+    while ((m = q_pop(&a->mailbox)) != NULL) { control_push(sys, id, ATTO_CONTROL_DEAD_LETTER, ATTO_E_STALE); msg_free(m); }
+    while ((m = q_pop(&a->staged)) != NULL) msg_free(m);
+    msg_free(a->turn_msg); a->turn_msg = NULL;
+    a->turn = 0;
+    atto_protocol_destroy(a->proto); a->proto = NULL;
+    atto_protocol_destroy(a->pending); a->pending = NULL;
+    if (control_kind) control_push(sys, id, control_kind, detail);
+    if (a->generation != UINT32_MAX)  /* wrapping would re-admit an old id: retire the slot forever instead */
+        push_u32(&sys->free_slots, &sys->nfree, &sys->capfree, slot);
+}
+
+/* Commit backing for [0, need). Caller has already checked the budget. */
+static atto_status heap_commit(actor_t *a, uint64_t need) {
+    if (need <= a->heap_cap) return ATTO_OK;
+    uint64_t nc = a->heap_cap ? a->heap_cap : 4096;
+    while (nc < need) nc *= 2;
+    if (nc > a->max_heap) nc = a->max_heap;
+    uint8_t *nh = (uint8_t *)calloc(1, (size_t)nc);
+    if (!nh) return ATTO_E_NO_MEMORY;
+    if (a->heap) { memcpy(nh, a->heap, a->heap_used); scrub(a->heap, a->heap_cap); free(a->heap); }
+    a->heap = nh;
+    a->heap_cap = (uint32_t)nc;
+    return ATTO_OK;
+}
+
+atto_status atto_system_create(uint32_t abi_major, const char *substrate, uint64_t tenant_budget, atto_system **out) {
+    if (abi_major != ATTO_ABI_MAJOR) return ATTO_E_ABI_MISMATCH;
+    if (!out || !label_valid(substrate) || tenant_budget == 0) return ATTO_E_INVALID_ARG;
+    atto_system *s = (atto_system *)calloc(1, sizeof *s);
+    if (!s) return ATTO_E_NO_MEMORY;
+    s->substrate = dupstr(substrate);
+    if (!s->substrate) { free(s); return ATTO_E_NO_MEMORY; }
+    s->tenant_budget = tenant_budget;
+    MUTEX_INIT(&s->mu);
+    *out = s;
+    return ATTO_OK;
+}
+
+void atto_system_destroy(atto_system *sys) {
+    if (!sys) return;
+    MUTEX_LOCK(&sys->mu);
+    for (uint32_t i = 0; i < sys->nslots; i++) {
+        actor_t *a = sys->slots[i];
+        actor_retire(sys, i, ATTO_ACTOR_STOPPED, 0, 0);
+        free(a->name); free(a->lang); free(a);
+    }
+    msg_t *m;
+    while ((m = q_pop(&sys->outbox)) != NULL) msg_free(m);
+    free(sys->slots); free(sys->free_slots); free(sys->controls);
+    free(sys->tickets); free(sys->free_tickets); free(sys->substrate);
+    MUTEX_UNLOCK(&sys->mu);
+    MUTEX_DESTROY(&sys->mu);
+    free(sys);
+}
+
+atto_status atto_system_stats(atto_system *sys, uint64_t *reserved, uint64_t *committed, uint32_t *live) {
+    if (!sys) return ATTO_E_INVALID_ARG;
+    MUTEX_LOCK(&sys->mu);
+    uint64_t c = 0; uint32_t n = 0;
+    for (uint32_t i = 0; i < sys->nslots; i++) {
+        actor_t *a = sys->slots[i];
+        if (a->state == 0 || a->retired) continue;
+        n++;
+        c += a->heap_cap + a->ticket_charge + a->snap_used;
+    }
+    if (reserved) *reserved = sys->reserved;
+    if (committed) *committed = c;
+    if (live) *live = n;
+    MUTEX_UNLOCK(&sys->mu);
+    return ATTO_OK;
+}
+
+/* ------------------------------------------------------------------ lifecycle */
+
+atto_status atto_actor_spawn(atto_system *sys, const char *name, const char *lang, const atto_protocol *proto,
+                             uint64_t max_heap, uint32_t mailbox_capacity, atto_actor_id *out) {
+    if (!sys || !proto || !out || !label_valid(name) || !label_valid(lang)) return ATTO_E_INVALID_ARG;
+    if (max_heap == 0 || max_heap > UINT32_MAX) return ATTO_E_INVALID_ARG;
+    uint64_t fields_end = protocol_fields_end(proto);
+    if (fields_end > max_heap) return ATTO_E_BUDGET;
+
+    MUTEX_LOCK(&sys->mu);
+    atto_status st = ATTO_OK;
+    if (sys->reserved + max_heap > sys->tenant_budget || sys->reserved + max_heap < sys->reserved) {
+        st = ATTO_E_ADMISSION;
+        goto out;
+    }
+    uint32_t slot;
+    actor_t *a;
+    if (sys->nfree > 0 && sys->nslots >= REUSE_THRESHOLD) {
+        slot = sys->free_slots[--sys->nfree];
+        a = sys->slots[slot];
+        free(a->name); free(a->lang);
+        uint32_t gen = a->generation + 1;
+        memset(a, 0, sizeof *a);
+        a->generation = gen;
+    } else {
+        if (sys->nslots >= MAX_SLOTS) { st = ATTO_E_ADMISSION; goto out; }
+        if (sys->nslots == sys->capslots) {
+            uint32_t nc = sys->capslots ? sys->capslots * 2 : 16;
+            actor_t **ns = (actor_t **)realloc(sys->slots, nc * sizeof(actor_t *));
+            if (!ns) { st = ATTO_E_NO_MEMORY; goto out; }
+            sys->slots = ns; sys->capslots = nc;
+        }
+        a = (actor_t *)calloc(1, sizeof *a);
+        if (!a) { st = ATTO_E_NO_MEMORY; goto out; }
+        a->generation = 1;
+        slot = sys->nslots;
+        sys->slots[sys->nslots++] = a;
+    }
+    a->name = dupstr(name);
+    a->lang = dupstr(lang);
+    a->proto = protocol_clone(proto);
+    a->max_heap = max_heap;
+    a->mailbox_capacity = mailbox_capacity ? mailbox_capacity : DEFAULT_MAILBOX;
+    if (!a->name || !a->lang || !a->proto || heap_commit(a, fields_end) != ATTO_OK) {
+        /* leave a clean tombstone; nothing was charged */
+        a->state = ATTO_ACTOR_FAILED;
+        actor_retire(sys, slot, ATTO_ACTOR_FAILED, 0, 0);
+        st = ATTO_E_NO_MEMORY;
+        goto out;
+    }
+    a->heap_used = (uint32_t)fields_end;
+    a->state = ATTO_ACTOR_RUNNING;
+    a->reserved_held = 1;
+    sys->reserved += max_heap;
+    *out = make_id(slot, a->generation);
+out:
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+atto_status atto_actor_stop(atto_system *sys, atto_actor_id id) {
+    if (!sys) return ATTO_E_INVALID_ARG;
+    MUTEX_LOCK(&sys->mu);
+    atto_status st = ATTO_OK;
+    actor_t *a = actor_lookup(sys, id, &st, 0);
+    if (a) {
+        if (a->turn) a->stop_requested = 1;
+        else actor_retire(sys, (uint32_t)((id >> 32) - 1), ATTO_ACTOR_STOPPED, ATTO_CONTROL_STOPPED, 0);
+    }
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+atto_status atto_actor_state(atto_system *sys, atto_actor_id id, int32_t *out) {
+    if (!sys || !out) return ATTO_E_INVALID_ARG;
+    MUTEX_LOCK(&sys->mu);
+    atto_status st = ATTO_OK;
+    actor_t *a = actor_lookup(sys, id, &st, 1);
+    if (a) *out = a->state;
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+atto_status atto_actor_upgrade(atto_system *sys, atto_actor_id id, const atto_protocol *next) {
+    if (!sys || !next) return ATTO_E_INVALID_ARG;
+    MUTEX_LOCK(&sys->mu);
+    atto_status st = ATTO_OK;
+    actor_t *a = actor_lookup(sys, id, &st, 0);
+    if (!a) goto out;
+    if (a->pending) { st = ATTO_E_STATE; goto out; }
+    if (next->schema_version <= a->proto->schema_version) { st = ATTO_E_INVALID_ARG; goto out; }
+    if (protocol_fields_end(next) > a->max_heap) { st = ATTO_E_BUDGET; goto out; }
+    a->pending = protocol_clone(next);
+    if (!a->pending) st = ATTO_E_NO_MEMORY;
+out:
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+/* ------------------------------------------------------------------ .attoabi */
+
+typedef struct { char *p; uint32_t n, cap; int oom; } sbuf;
+
+static void sb_putn(sbuf *b, const char *s, uint32_t n) {
+    if (b->oom) return;
+    if (b->n + n + 1 > b->cap) {
+        uint32_t nc = b->cap ? b->cap : 256;
+        while (nc < b->n + n + 1) nc *= 2;
+        char *np = (char *)realloc(b->p, nc);
+        if (!np) { b->oom = 1; return; }
+        b->p = np; b->cap = nc;
+    }
+    memcpy(b->p + b->n, s, n);
+    b->n += n;
+    b->p[b->n] = 0;
+}
+static void sb_put(sbuf *b, const char *s) { sb_putn(b, s, (uint32_t)strlen(s)); }
+static void sb_str(sbuf *b, const char *s) {
+    sb_put(b, "\"");
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') { char e[2] = {'\\', (char)c}; sb_putn(b, e, 2); }
+        else if (c < 0x20) { char e[7]; const char *hx = "0123456789abcdef";
+            e[0]='\\'; e[1]='u'; e[2]='0'; e[3]='0'; e[4]=hx[c>>4]; e[5]=hx[c&15]; e[6]=0; sb_put(b, e); }
+        else sb_putn(b, (const char *)&c, 1);
+    }
+    sb_put(b, "\"");
+}
+static void sb_u64(sbuf *b, uint64_t v) {
+    char t[24]; int i = 23; t[i] = 0;
+    do { t[--i] = (char)('0' + v % 10); v /= 10; } while (v);
+    sb_put(b, t + i);
+}
+static void sb_entries(sbuf *b, const entries_t *e) {
+    sb_put(b, "{");
+    for (uint32_t i = 0; i < e->n; i++) {
+        if (i) sb_put(b, ",");
+        sb_str(b, e->v[i].name); sb_put(b, ":"); sb_str(b, KIND_NAMES[e->v[i].kind]);
+    }
+    sb_put(b, "}");
+}
+
+atto_status atto_actor_abi_json(atto_system *sys, atto_actor_id id, char *buf, uint32_t cap, uint32_t *len) {
+    if (!sys || !len) return ATTO_E_INVALID_ARG;
+    MUTEX_LOCK(&sys->mu);
+    atto_status st = ATTO_OK;
+    sbuf b = {0};
+    actor_t *a = actor_lookup(sys, id, &st, 0);
+    if (!a) goto out;
+    sb_put(&b, "{\"attoabi\":1,\"abi_version\":");
+    sb_str(&b, "1.0");
+    sb_put(&b, ",\"profile\":\"language-host\",\"substrate\":"); sb_str(&b, sys->substrate);
+    sb_put(&b, ",\"guest_language\":"); sb_str(&b, a->lang);
+    sb_put(&b, ",\"actor\":"); sb_str(&b, a->name);
+    sb_put(&b, ",\"quota\":{\"max_heap_bytes\":\""); sb_u64(&b, a->max_heap);
+    sb_put(&b, "\",\"mailbox_capacity\":\""); sb_u64(&b, a->mailbox_capacity);
+    sb_put(&b, "\"},\"receives\":"); sb_entries(&b, &a->proto->recv);
+    sb_put(&b, ",\"sends\":"); sb_entries(&b, &a->proto->send);
+    sb_put(&b, ",\"state_schema\":{\"version\":\""); sb_u64(&b, a->proto->schema_version);
+    sb_put(&b, "\",\"fields\":[");
+    for (uint32_t i = 0; i < a->proto->nfields; i++) {
+        if (i) sb_put(&b, ",");
+        sb_put(&b, "{\"name\":"); sb_str(&b, a->proto->fields[i].name);
+        sb_put(&b, ",\"kind\":"); sb_str(&b, KIND_NAMES[a->proto->fields[i].kind]);
+        sb_put(&b, ",\"offset\":\""); sb_u64(&b, a->proto->fields[i].offset);
+        sb_put(&b, "\"}");
+    }
+    sb_put(&b, "]}}");
+    if (b.oom) { st = ATTO_E_NO_MEMORY; goto out; }
+    *len = b.n;
+    if (!buf || cap < b.n + 1) { st = ATTO_E_BUFFER; goto out; }
+    memcpy(buf, b.p, b.n + 1);
+out:
+    free(b.p);
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+/* ------------------------------------------------------------------ mail */
+
+atto_status atto_send(atto_system *sys, atto_actor_id to, const char *type, const uint8_t *payload, uint32_t len) {
+    if (!sys || !type) return ATTO_E_INVALID_ARG;
+    MUTEX_LOCK(&sys->mu);
+    atto_status st = ATTO_OK;
+    actor_t *a = actor_lookup(sys, to, &st, 1);
+    if (!a) goto out;
+    if (a->retired || a->state != ATTO_ACTOR_RUNNING || a->stop_requested) { st = ATTO_E_STATE; goto out; }
+    const entry_t *e = entries_find(&a->proto->recv, type);
+    if (!e) { st = ATTO_E_PROTOCOL; goto out; }
+    if ((st = payload_check(e->kind, payload, len)) != ATTO_OK) goto out;
+    if (a->mailbox.count >= a->mailbox_capacity) { st = ATTO_E_MAILBOX_FULL; goto out; }
+    msg_t *m = msg_new(type, e->kind, payload, len, ATTO_HOST, to);
+    if (!m) { st = ATTO_E_NO_MEMORY; goto out; }
+    q_push(&a->mailbox, m);
+out:
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+static actor_t *turn_lookup(atto_system *sys, atto_turn_id turn, uint32_t *slot_out) {
+    uint64_t hi = turn >> 40;
+    if (turn == 0 || hi == 0 || hi > sys->nslots) return NULL;
+    actor_t *a = sys->slots[hi - 1];
+    if (a->retired || a->turn != turn) return NULL;
+    if (slot_out) *slot_out = (uint32_t)(hi - 1);
+    return a;
+}
+
+atto_status atto_next_turn(atto_system *sys, atto_turn_id *out) {
+    if (!sys || !out) return ATTO_E_INVALID_ARG;
+    MUTEX_LOCK(&sys->mu);
+    atto_status st = ATTO_IDLE;
+    for (uint32_t k = 0; k < sys->nslots; k++) {
+        uint32_t slot = (sys->rr + k) % sys->nslots;
+        actor_t *a = sys->slots[slot];
+        if (a->state != ATTO_ACTOR_RUNNING || a->retired || a->turn) continue;
+        if (!a->pending && a->mailbox.count == 0) continue;
+        if (a->pending) {
+            /* MIGRATE turn: snapshot, then extend the heap to the new declared fields. */
+            uint64_t need = protocol_fields_end(a->pending);
+            uint8_t ver[8];
+            atto_encode_i64((int64_t)a->proto->schema_version, ver);
+            msg_t *m = msg_new("$migrate", K_I64, ver, 8, ATTO_HOST, make_id(slot, a->generation));
+            uint8_t *snap = a->heap_used ? (uint8_t *)malloc(a->heap_used) : NULL;
+            if (!m || (a->heap_used && !snap)) { msg_free(m); free(snap); st = ATTO_E_NO_MEMORY; break; }
+            if (a->heap_used) memcpy(snap, a->heap, a->heap_used);
+            if (need > a->heap_used) {
+                if (need + a->ticket_charge > a->max_heap || heap_commit(a, need) != ATTO_OK) {
+                    msg_free(m); free(snap);
+                    atto_protocol_destroy(a->pending); a->pending = NULL;
+                    control_push(sys, make_id(slot, a->generation), ATTO_CONTROL_ROLLED_BACK, ATTO_E_BUDGET);
+                    continue;
+                }
+                memset(a->heap + a->heap_used, 0, (size_t)(need - a->heap_used));
+            }
+            a->snap = snap;
+            a->snap_used = a->heap_used;
+            if (need > a->heap_used) a->heap_used = (uint32_t)need;
+            a->turn_kind = ATTO_TURN_MIGRATE;
+            a->turn_msg = m;
+        } else {
+            a->turn_kind = ATTO_TURN_MESSAGE;
+            a->turn_msg = q_pop(&a->mailbox);
+        }
+        sys->turn_seq = (sys->turn_seq + 1) & TURN_SEQ_MASK;
+        if (sys->turn_seq == 0) sys->turn_seq = 1;
+        a->turn = ((uint64_t)(slot + 1) << 40) | sys->turn_seq;
+        *out = a->turn;
+        sys->rr = slot + 1;
+        st = ATTO_OK;
+        break;
+    }
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+atto_status atto_turn_info(atto_system *sys, atto_turn_id turn, atto_actor_id *actor, atto_actor_id *sender, int32_t *kind) {
+    if (!sys) return ATTO_E_INVALID_ARG;
+    MUTEX_LOCK(&sys->mu);
+    atto_status st = ATTO_OK;
+    uint32_t slot;
+    actor_t *a = turn_lookup(sys, turn, &slot);
+    if (!a) st = ATTO_E_NOT_IN_TURN;
+    else {
+        if (actor) *actor = make_id(slot, a->generation);
+        if (sender) *sender = a->turn_msg->sender;
+        if (kind) *kind = a->turn_kind;
+    }
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+static atto_status copy_msg(const msg_t *m, char *tb, uint32_t tcap, uint32_t *tlen,
+                            uint8_t *pb, uint32_t pcap, uint32_t *plen) {
+    uint32_t tl = (uint32_t)strlen(m->type);
+    if (tlen) *tlen = tl;
+    if (plen) *plen = m->len;
+    if ((tb && tcap < tl + 1) || (pb && pcap < m->len)) return ATTO_E_BUFFER;
+    if (tb) memcpy(tb, m->type, tl + 1);
+    if (pb && m->len) memcpy(pb, m->payload, m->len);
+    return ATTO_OK;
+}
+
+atto_status atto_turn_message(atto_system *sys, atto_turn_id turn, char *tb, uint32_t tcap, uint32_t *tlen,
+                              uint8_t *pb, uint32_t pcap, uint32_t *plen) {
+    if (!sys) return ATTO_E_INVALID_ARG;
+    MUTEX_LOCK(&sys->mu);
+    actor_t *a = turn_lookup(sys, turn, NULL);
+    atto_status st = a ? copy_msg(a->turn_msg, tb, tcap, tlen, pb, pcap, plen) : ATTO_E_NOT_IN_TURN;
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+atto_status atto_turn_send(atto_system *sys, atto_turn_id turn, atto_actor_id to, const char *type,
+                           const uint8_t *payload, uint32_t len) {
+    if (!sys || !type) return ATTO_E_INVALID_ARG;
+    MUTEX_LOCK(&sys->mu);
+    atto_status st = ATTO_OK;
+    uint32_t slot;
+    actor_t *a = turn_lookup(sys, turn, &slot);
+    if (!a) { st = ATTO_E_NOT_IN_TURN; goto out; }
+    if (a->turn_kind == ATTO_TURN_MIGRATE) { st = ATTO_E_STATE; goto out; }
+    const entry_t *e = entries_find(&a->proto->send, type);
+    if (!e) { st = ATTO_E_PROTOCOL; goto out; }
+    if ((st = payload_check(e->kind, payload, len)) != ATTO_OK) goto out;
+    if (to != ATTO_HOST) {
+        actor_t *t = actor_lookup(sys, to, &st, 0);
+        if (!t) goto out;
+        const entry_t *te = entries_find(&t->proto->recv, type);
+        if (!te || te->kind != e->kind) { st = ATTO_E_PROTOCOL; goto out; }
+    }
+    msg_t *m = msg_new(type, e->kind, payload, len, make_id(slot, a->generation), to);
+    if (!m) { st = ATTO_E_NO_MEMORY; goto out; }
+    q_push(&a->staged, m);
+out:
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+static void publish(atto_system *sys, msg_t *m) {
+    if (m->to == ATTO_HOST) { q_push(&sys->outbox, m); return; }
+    atto_status st = ATTO_OK;
+    actor_t *t = actor_lookup(sys, m->to, &st, 0);
+    if (t && (t->state != ATTO_ACTOR_RUNNING || t->stop_requested)) { t = NULL; st = ATTO_E_STALE; }
+    if (t) {
+        const entry_t *te = entries_find(&t->proto->recv, m->type);
+        if (!te || te->kind != m->kind) { t = NULL; st = ATTO_E_PROTOCOL; }  /* target upgraded mid-turn */
+    }
+    if (t && t->mailbox.count >= t->mailbox_capacity) { t = NULL; st = ATTO_E_MAILBOX_FULL; }
+    if (!t) { control_push(sys, m->to, ATTO_CONTROL_DEAD_LETTER, st); msg_free(m); return; }
+    q_push(&t->mailbox, m);
+}
+
+atto_status atto_turn_end(atto_system *sys, atto_turn_id turn, atto_status outcome) {
+    if (!sys) return ATTO_E_INVALID_ARG;
+    MUTEX_LOCK(&sys->mu);
+    atto_status st = ATTO_OK;
+    uint32_t slot;
+    actor_t *a = turn_lookup(sys, turn, &slot);
+    if (!a) { st = ATTO_E_NOT_IN_TURN; goto out; }
+    atto_actor_id id = make_id(slot, a->generation);
+    msg_t *m;
+    if (a->turn_kind == ATTO_TURN_MIGRATE) {
+        if (outcome == ATTO_OK) {
+            atto_protocol_destroy(a->proto);
+            a->proto = a->pending;
+            a->pending = NULL;
+            /* Drain: queued mail the new protocol no longer accepts is dead-lettered. */
+            queue_t keep = {0};
+            while ((m = q_pop(&a->mailbox)) != NULL) {
+                const entry_t *e = entries_find(&a->proto->recv, m->type);
+                if (e && e->kind == m->kind) q_push(&keep, m);
+                else { control_push(sys, id, ATTO_CONTROL_DEAD_LETTER, ATTO_E_PROTOCOL); msg_free(m); }
+            }
+            a->mailbox = keep;
+            control_push(sys, id, ATTO_CONTROL_UPGRADED, (int32_t)a->proto->schema_version);
+        } else {
+            /* Failure-atomic rollback: restore the heap byte-for-byte. */
+            if (a->heap_used > a->snap_used) memset(a->heap + a->snap_used, 0, a->heap_used - a->snap_used);
+            if (a->snap_used) memcpy(a->heap, a->snap, a->snap_used);
+            a->heap_used = a->snap_used;
+            atto_protocol_destroy(a->pending);
+            a->pending = NULL;
+            control_push(sys, id, ATTO_CONTROL_ROLLED_BACK, outcome);
+        }
+        if (a->snap) { scrub(a->snap, a->snap_used); free(a->snap); }
+        a->snap = NULL; a->snap_used = 0;
+    } else if (outcome == ATTO_OK) {
+        while ((m = q_pop(&a->staged)) != NULL) publish(sys, m);
+    } else {
+        actor_retire(sys, slot, ATTO_ACTOR_FAILED, ATTO_CONTROL_FAILED, outcome);
+        goto out;
+    }
+    msg_free(a->turn_msg);
+    a->turn_msg = NULL;
+    a->turn = 0;
+    if (a->stop_requested) actor_retire(sys, slot, ATTO_ACTOR_STOPPED, ATTO_CONTROL_STOPPED, 0);
+out:
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+atto_status atto_host_recv(atto_system *sys, atto_actor_id *sender, char *tb, uint32_t tcap, uint32_t *tlen,
+                           uint8_t *pb, uint32_t pcap, uint32_t *plen) {
+    if (!sys) return ATTO_E_INVALID_ARG;
+    MUTEX_LOCK(&sys->mu);
+    atto_status st = ATTO_IDLE;
+    msg_t *m = sys->outbox.head;
+    if (m) {
+        if (sender) *sender = m->sender;
+        /* Dequeue only when the caller can take the whole message: a NULL type
+         * buffer (or NULL payload buffer for a non-empty payload) is a length query. */
+        if (!tb || (m->len && !pb)) {
+            if (tlen) *tlen = (uint32_t)strlen(m->type);
+            if (plen) *plen = m->len;
+            st = ATTO_E_BUFFER;
+        } else {
+            st = copy_msg(m, tb, tcap, tlen, pb, pcap, plen);
+            if (st == ATTO_OK) msg_free(q_pop(&sys->outbox));
+        }
+    }
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+atto_status atto_next_control(atto_system *sys, atto_actor_id *actor, int32_t *kind, int32_t *detail) {
+    if (!sys) return ATTO_E_INVALID_ARG;
+    MUTEX_LOCK(&sys->mu);
+    atto_status st = ATTO_IDLE;
+    if (sys->ctl_n) {
+        control_t c = sys->controls[sys->ctl_head];
+        sys->ctl_head = (sys->ctl_head + 1) % sys->ctl_cap;
+        sys->ctl_n--;
+        if (actor) *actor = c.actor;
+        if (kind) *kind = c.kind;
+        if (detail) *detail = c.detail;
+        st = ATTO_OK;
+    }
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+/* ------------------------------------------------------------------ heap */
+
+#define HEAP_PROLOGUE                                       \
+    if (!sys) return ATTO_E_INVALID_ARG;                    \
+    MUTEX_LOCK(&sys->mu);                                   \
+    atto_status st = ATTO_OK;                               \
+    actor_t *a = turn_lookup(sys, turn, NULL);              \
+    if (!a) { st = ATTO_E_NOT_IN_TURN; goto out; }
+
+static int in_bounds(const actor_t *a, uint32_t off, uint32_t len) {
+    return (uint64_t)off + len <= a->heap_used;
+}
+
+atto_status atto_heap_alloc(atto_system *sys, atto_turn_id turn, uint32_t size, uint32_t *out_off) {
+    HEAP_PROLOGUE
+    if (size == 0 || !out_off) { st = ATTO_E_INVALID_ARG; goto out; }
+    {
+        uint64_t start = ((uint64_t)a->heap_used + 7) & ~(uint64_t)7;
+        uint64_t end = start + size;
+        if (end + a->ticket_charge > a->max_heap) { st = ATTO_E_BUDGET; goto out; }
+        if ((st = heap_commit(a, end)) != ATTO_OK) goto out;
+        memset(a->heap + a->heap_used, 0, (size_t)(end - a->heap_used));
+        a->heap_used = (uint32_t)end;
+        *out_off = (uint32_t)start;
+    }
+out:
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+atto_status atto_heap_read(atto_system *sys, atto_turn_id turn, uint32_t off, uint8_t *buf, uint32_t len) {
+    HEAP_PROLOGUE
+    if (len && !buf) { st = ATTO_E_INVALID_ARG; goto out; }
+    if (!in_bounds(a, off, len)) { st = ATTO_E_BOUNDS; goto out; }
+    if (len) memcpy(buf, a->heap + off, len);
+out:
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+atto_status atto_heap_write(atto_system *sys, atto_turn_id turn, uint32_t off, const uint8_t *buf, uint32_t len) {
+    HEAP_PROLOGUE
+    if (len && !buf) { st = ATTO_E_INVALID_ARG; goto out; }
+    if (!in_bounds(a, off, len)) { st = ATTO_E_BOUNDS; goto out; }
+    if (len) memcpy(a->heap + off, buf, len);
+out:
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+atto_status atto_heap_get_i64(atto_system *sys, atto_turn_id turn, uint32_t off, int64_t *v) {
+    HEAP_PROLOGUE
+    if (!v) { st = ATTO_E_INVALID_ARG; goto out; }
+    if (!in_bounds(a, off, 8)) { st = ATTO_E_BOUNDS; goto out; }
+    *v = atto_decode_i64(a->heap + off);
+out:
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+atto_status atto_heap_set_i64(atto_system *sys, atto_turn_id turn, uint32_t off, int64_t v) {
+    HEAP_PROLOGUE
+    if (!in_bounds(a, off, 8)) { st = ATTO_E_BOUNDS; goto out; }
+    atto_encode_i64(v, a->heap + off);
+out:
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+atto_status atto_heap_get_f64(atto_system *sys, atto_turn_id turn, uint32_t off, double *v) {
+    HEAP_PROLOGUE
+    if (!v) { st = ATTO_E_INVALID_ARG; goto out; }
+    if (!in_bounds(a, off, 8)) { st = ATTO_E_BOUNDS; goto out; }
+    *v = atto_decode_f64(a->heap + off);
+out:
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+atto_status atto_heap_set_f64(atto_system *sys, atto_turn_id turn, uint32_t off, double v) {
+    HEAP_PROLOGUE
+    if (!in_bounds(a, off, 8)) { st = ATTO_E_BOUNDS; goto out; }
+    atto_encode_f64(v, a->heap + off);
+out:
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+atto_status atto_heap_get_bool(atto_system *sys, atto_turn_id turn, uint32_t off, uint8_t *v) {
+    HEAP_PROLOGUE
+    if (!v) { st = ATTO_E_INVALID_ARG; goto out; }
+    if (!in_bounds(a, off, 1)) { st = ATTO_E_BOUNDS; goto out; }
+    if (a->heap[off] > 1) { st = ATTO_E_PAYLOAD; goto out; }
+    *v = a->heap[off];
+out:
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+atto_status atto_heap_set_bool(atto_system *sys, atto_turn_id turn, uint32_t off, uint8_t v) {
+    HEAP_PROLOGUE
+    if (v > 1) { st = ATTO_E_PAYLOAD; goto out; }
+    if (!in_bounds(a, off, 1)) { st = ATTO_E_BOUNDS; goto out; }
+    a->heap[off] = v;
+out:
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+atto_status atto_heap_usage(atto_system *sys, atto_turn_id turn, uint32_t *used, uint64_t *budget) {
+    HEAP_PROLOGUE
+    if (used) *used = a->heap_used;
+    if (budget) *budget = a->max_heap;
+out:
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+/* ------------------------------------------------------------------ wake tickets */
+
+atto_status atto_turn_ticket(atto_system *sys, atto_turn_id turn, atto_ticket_id *out) {
+    if (!sys || !out) return ATTO_E_INVALID_ARG;
+    MUTEX_LOCK(&sys->mu);
+    atto_status st = ATTO_OK;
+    uint32_t slot;
+    actor_t *a = turn_lookup(sys, turn, &slot);
+    if (!a) { st = ATTO_E_NOT_IN_TURN; goto out; }
+    if (a->turn_kind == ATTO_TURN_MIGRATE) { st = ATTO_E_STATE; goto out; }
+    if ((uint64_t)a->heap_used + a->ticket_charge + ATTO_TICKET_CHARGE_BYTES > a->max_heap) { st = ATTO_E_BUDGET; goto out; }
+    uint32_t idx;
+    if (sys->nfree_tickets) {
+        idx = sys->free_tickets[--sys->nfree_tickets];
+        sys->tickets[idx].generation++;
+        if (sys->tickets[idx].generation == 0) sys->tickets[idx].generation = 1;
+    } else {
+        if (sys->ntickets == sys->captickets) {
+            uint32_t nc = sys->captickets ? sys->captickets * 2 : 16;
+            ticket_t *nt = (ticket_t *)realloc(sys->tickets, nc * sizeof(ticket_t));
+            if (!nt) { st = ATTO_E_NO_MEMORY; goto out; }
+            sys->tickets = nt; sys->captickets = nc;
+        }
+        idx = sys->ntickets++;
+        sys->tickets[idx].generation = 1;
+    }
+    sys->tickets[idx].live = 1;
+    sys->tickets[idx].actor = make_id(slot, a->generation);
+    a->ticket_charge += ATTO_TICKET_CHARGE_BYTES;
+    *out = make_id(idx, sys->tickets[idx].generation);
+out:
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+static ticket_t *ticket_lookup(atto_system *sys, atto_ticket_id id, uint32_t *idx) {
+    uint64_t hi = id >> 32;
+    if (hi == 0 || hi > sys->ntickets) return NULL;
+    ticket_t *t = &sys->tickets[hi - 1];
+    if (!t->live || t->generation != (uint32_t)id) return NULL;
+    *idx = (uint32_t)(hi - 1);
+    return t;
+}
+
+atto_status atto_wake(atto_system *sys, atto_ticket_id ticket, const char *type, const uint8_t *payload, uint32_t len) {
+    if (!sys || !type) return ATTO_E_INVALID_ARG;
+    MUTEX_LOCK(&sys->mu);
+    atto_status st = ATTO_OK;
+    uint32_t idx;
+    ticket_t *t = ticket_lookup(sys, ticket, &idx);
+    if (!t) { st = ATTO_E_TICKET; goto out; }
+    actor_t *a = actor_lookup(sys, t->actor, &st, 0);
+    if (!a) goto out;  /* unreachable: retirement revokes tickets */
+    const entry_t *e = entries_find(&a->proto->recv, type);
+    if (!e) { st = ATTO_E_PROTOCOL; goto out; }
+    if ((st = payload_check(e->kind, payload, len)) != ATTO_OK) goto out;
+    if (a->mailbox.count >= a->mailbox_capacity) { st = ATTO_E_MAILBOX_FULL; goto out; } /* ticket kept */
+    msg_t *m = msg_new(type, e->kind, payload, len, t->actor, t->actor);
+    if (!m) { st = ATTO_E_NO_MEMORY; goto out; }
+    q_push(&a->mailbox, m);
+    a->ticket_charge -= ATTO_TICKET_CHARGE_BYTES;
+    ticket_release(sys, idx);
+out:
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+atto_status atto_ticket_cancel(atto_system *sys, atto_ticket_id ticket) {
+    if (!sys) return ATTO_E_INVALID_ARG;
+    MUTEX_LOCK(&sys->mu);
+    atto_status st = ATTO_OK;
+    uint32_t idx;
+    ticket_t *t = ticket_lookup(sys, ticket, &idx);
+    if (!t) st = ATTO_E_TICKET;
+    else {
+        atto_status ignore;
+        actor_t *a = actor_lookup(sys, t->actor, &ignore, 0);
+        if (a) a->ticket_charge -= ATTO_TICKET_CHARGE_BYTES;
+        ticket_release(sys, idx);
+    }
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
