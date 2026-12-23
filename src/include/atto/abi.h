@@ -157,7 +157,8 @@ typedef struct atto_actor_ops {
 /* ------------------------------------------------------------------ */
 
 /** Spawn an actor; returns its pid, or 0 when the table is full or the
- *  vtable fails closed (missing on_message, or on_spawn returned != 0). */
+ *  vtable fails closed (missing on_message, or on_spawn returned != 0).
+ *  The registry copies `ops`; the caller need not keep it alive. */
 uint64_t atto_actor_spawn(const atto_host_t* host, const atto_actor_ops_t* ops,
                           atto_value_t init);
 

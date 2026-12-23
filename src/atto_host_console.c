@@ -7,10 +7,11 @@
 #include "atto/abi.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 
 #define ATTO_MAX_ACTORS 256
 
-static const atto_actor_ops_t* g_actors[ATTO_MAX_ACTORS];
+static atto_actor_ops_t* g_actors[ATTO_MAX_ACTORS];
 static uint64_t g_actor_count = 0;
 
 uint64_t atto_actor_spawn(const atto_host_t* host,
@@ -19,7 +20,14 @@ uint64_t atto_actor_spawn(const atto_host_t* host,
   if (g_actor_count >= ATTO_MAX_ACTORS) return 0;
 
   uint64_t pid = ++g_actor_count;
-  g_actors[pid - 1] = ops;
+  /* The registry owns a copy of the vtable: bindings may pass a stack or
+   * temporary struct, and the actor outlives the spawn() call. Slots are
+   * never reclaimed in this scaffold (no stop API yet), so the copy is
+   * process-lifetime by design. */
+  atto_actor_ops_t* copy = malloc(sizeof(*copy));
+  if (copy == NULL) return 0;
+  *copy = *ops;
+  g_actors[pid - 1] = copy;
 
   if (ops->on_spawn != NULL) {
     if (ops->on_spawn(ops->ctx, pid, init) != 0) {
