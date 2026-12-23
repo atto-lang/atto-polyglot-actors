@@ -10,4 +10,9 @@ langs/dotnet/**/bin/
 langs/dotnet/**/obj/
 langs/erlang/priv/
 langs/erlang/ebin/
+langs/erlang/c_src/atto_nif.so
+langs/ruby/Makefile
+langs/ruby/atto_abi.bundle
+langs/ruby/atto_abi.bundle.dSYM/
+langs/ruby/atto_abi.o
 .DS_Store
