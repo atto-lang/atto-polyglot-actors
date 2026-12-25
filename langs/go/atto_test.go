@@ -3,7 +3,9 @@ package atto
 // Conformance scenario for the Go binding (mirrors src/tests/test_core.c).
 
 import (
+	"bytes"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -188,5 +190,89 @@ func TestAttoabiDescriptor(t *testing.T) {
 	j, err := rt.AbiJSON(a)
 	if err != nil || !strings.Contains(j, `"guest_language":"go"`) {
 		t.Fatalf("%q %v", j, err)
+	}
+}
+
+// ---- merged from PR #1: echo over request/reply with structured values, lifecycle ----
+
+func TestEchoCallWithStructuredValues(t *testing.T) {
+	rt := newRT(t, 64<<20)
+	p := MustProtocol(map[string]string{"Echo": "value", "Ignore": "unit"}, map[string]string{"Echoed": "value"}, 1, nil)
+	e, _ := rt.Spawn("echo", p, func(t *Turn) error {
+		if t.Type != "Echo" {
+			return nil
+		}
+		v, err := t.Value()
+		if err != nil {
+			return err
+		}
+		out, err := EncodeValue(map[string]any{"echoed": v})
+		if err != nil {
+			return err
+		}
+		return t.Reply("Echoed", out)
+	}, 4096)
+	msg := map[string]any{"z": []any{int64(1), 2.5, "three", nil, true, Bytes{0, 255}}, "a": ActorRef(e),
+		"nested": map[string]any{"k": map[string]any{}}}
+	enc, err := EncodeValue(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := rt.Call(e, "Echo", enc)
+	if err != nil || r.Type != "Echoed" {
+		t.Fatalf("call: %v %v", r, err)
+	}
+	got, err := DecodeValue(r.Payload)
+	if err != nil || !reflect.DeepEqual(got, map[string]any{"echoed": msg}) {
+		t.Fatalf("got %#v %v", got, err)
+	}
+	a, _ := EncodeValue(map[string]any{"b": 1, "a": 2})
+	b, _ := EncodeValue(map[string]any{"a": 2, "b": 1})
+	if !bytes.Equal(a, b) {
+		t.Fatal("not canonical")
+	}
+	if _, err := rt.Call(e, "Ignore", nil); status(err) != NoReply {
+		t.Fatalf("no reply: %v", err)
+	}
+	if s := status(rt.Send(e, "Echo", []byte{7, 2, 0, 0, 0})); s != Payload {
+		t.Fatalf("truncated map: %d", s)
+	}
+}
+
+func TestLifecycleStartAndStop(t *testing.T) {
+	rt := newRT(t, 64<<20)
+	p := MustProtocol(map[string]string{"Get": "unit"}, map[string]string{"Value": "i64", "Bye": "i64"}, 1,
+		map[string]Field{"n": {"i64", 0}})
+	if err := p.OnStart("i64"); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.OnStop(); err != nil {
+		t.Fatal(err)
+	}
+	a, err := rt.SpawnWithInit("life", p, func(t *Turn) error {
+		switch {
+		case t.IsStart():
+			return t.SetI64("n", DecodeI64(t.Payload))
+		case t.IsStop():
+			n, _ := t.GetI64("n")
+			return t.Send(Host, "Bye", EncodeI64(n))
+		default:
+			n, _ := t.GetI64("n")
+			return t.Reply("Value", EncodeI64(n))
+		}
+	}, 4096, EncodeI64(7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := rt.Call(a, "Get", nil); err != nil || r.Type != "Value" || DecodeI64(r.Payload) != 7 {
+		t.Fatalf("get: %v %v", r, err)
+	}
+	rt.Stop(a)
+	rt.Run()
+	if m, _ := rt.Recv(); m == nil || m.Sender != a || m.Type != "Bye" || DecodeI64(m.Payload) != 7 {
+		t.Fatalf("bye: %v", m)
+	}
+	if st, _ := rt.State(a); st != Stopped {
+		t.Fatalf("state %d", st)
 	}
 }

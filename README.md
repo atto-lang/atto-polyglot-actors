@@ -63,7 +63,24 @@ them all. So the core is the only implementation of the contract:
   restore the previous handler.
 - **`.attoabi`**: `atto_actor_abi_json` emits the machine-readable descriptor
   with the language-host profile (substrate, guest language, quota, protocol,
-  state schema).
+  state schema, lifecycle).
+- **Structured values**: the `"value"` payload kind carries nil, bool, i64,
+  f64, string, bytes, list, map and actor references in one canonical,
+  length-prefixed encoding. The core validates every byte: depth limit, UTF-8,
+  strictly sorted unique map keys (so equal values have equal bytes) and
+  canonical NaN. Nothing is borrowed across the boundary.
+- **Request/reply**: `atto_ask` attaches a one-shot reply ticket. The actor's
+  `reply` settles it exactly once, and a fault, a missing reply
+  (`ATTO_E_NO_REPLY`) or a dead letter settles it too. Every binding has a
+  blocking `call()`.
+- **Lifecycle turns**: a protocol can declare `on_start(kind)`, which gives the
+  actor a START turn carrying the spawn init (checked at spawn). `on_stop()`
+  gives a final STOP turn whose sends commit before retirement.
+
+The structured values, request/reply and lifecycle hooks adapt ideas from the
+console scaffold from [PR #1](https://github.com/atto-lang/atto-polyglot-actors/pull/1) (`atto/abi.h`: tagged values, synchronous send/reply,
+`on_spawn`/`on_terminate`). They are rebuilt as serialized values, reply
+tickets and turns, so they keep the copy-only, no-upcall rules above.
 
 ## Quick start
 
@@ -105,17 +122,19 @@ The same actor looks the same in every binding: `spawn(name, protocol, handler)`
 Each binding runs the same conformance scenario: round trip, heap isolation at
 the same offset, neutral-type negatives, guest fault containment with refund,
 admission denial, a wake ticket from another thread/goroutine/process, hot
-upgrade with rollback, and the `.attoabi` descriptor.
+upgrade with rollback, the `.attoabi` descriptor, PR #1's echo actor over `call()`
+with nested structured values (plus no-reply and malformed-value negatives),
+and START/STOP lifecycle turns.
 
 | Binding | Mechanism | Verified locally | CI |
 | --- | --- | --- | --- |
-| C / C++ | direct | yes (`-Werror`, ASan/UBSan, CMake) | ubuntu + macos |
-| Python | ctypes | yes (3.9) | 3.12 |
-| Node.js | N-API | yes (24) | 22 |
-| Ruby | Fiddle | yes (2.6) | 3.3 |
-| Java | FFM | yes (25) | 25 |
-| Rust | extern "C" | yes (1.100) | stable |
-| .NET | LibraryImport | yes (net11) | net8 |
+| C / C++ | direct | yes (4219 checks, `-Werror`, ASan/UBSan, CMake) | ubuntu + macos |
+| Python | ctypes | yes (3.9, 9/9) | 3.12 |
+| Node.js | N-API | yes (24, 9/9) | 22 |
+| Ruby | Fiddle | yes (2.6, 9/9) | 3.3 |
+| Java | FFM | yes (25, 23/23) | 25 |
+| Rust | extern "C" | yes (1.100, 9/9) | stable |
+| .NET | LibraryImport | yes (net11, 24/24) | net8 |
 | PHP | ext-ffi | **not yet run** | 8.3 |
 | Erlang | NIF | **not yet run** | OTP 27 |
 | Go | cgo | **not yet run** | 1.22 |

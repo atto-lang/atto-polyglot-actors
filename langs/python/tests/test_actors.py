@@ -139,6 +139,47 @@ class ActorTests(unittest.TestCase):
         import json
         self.assertEqual(json.loads(j)["receives"]["Inc"], "i64")
 
+    # ---- merged from PR #1: echo over request/reply with structured values, lifecycle ----
+
+    def test_echo_call_with_structured_values(self):
+        def echo(t):
+            if t.type == "Echo":
+                t.reply("Echoed", {"echoed": t.value})
+
+        e = self.rt.spawn("echo", atto.Protocol(receives={"Echo": "value", "Ignore": "unit"},
+                                                sends={"Echoed": "value"}), echo)
+        msg = {"z": [1, 2.5, "three", None, True, b"\x00\xff"], "a": atto.ActorRef(e), "nested": {"k": {}}}
+        type_, got = self.rt.call(e, "Echo", msg)
+        self.assertEqual(type_, "Echoed")
+        self.assertEqual(got, {"echoed": msg})
+        self.assertIsInstance(got["echoed"]["a"], atto.ActorRef)
+        self.assertEqual(atto.enc_value({"b": 1, "a": 2}), atto.enc_value({"a": 2, "b": 1}))  # canonical
+        with self.assertRaises(atto.AttoError) as e2:
+            self.rt.call(e, "Ignore")
+        self.assertEqual(e2.exception.status, atto.ATTO_E_NO_REPLY)
+        with self.assertRaises(atto.AttoError) as e3:
+            self.rt.send_raw(e, "Echo", b"\x07\x02\x00\x00\x00")  # truncated map
+        self.assertEqual(e3.exception.status, atto.ATTO_E_PAYLOAD)
+
+    def test_lifecycle_start_and_stop(self):
+        def body(t):
+            if t.is_start:
+                t.set_i64("n", t.value)
+            elif t.is_stop:
+                t.send(atto.HOST, "Bye", t.get_i64("n"))
+            else:
+                t.reply("Value", t.get_i64("n"))
+
+        p = atto.Protocol(receives={"Get": "unit"}, sends={"Value": "i64", "Bye": "i64"},
+                          fields={"n": ("i64", 0)}, on_start="i64", on_stop=True)
+        a = self.rt.spawn("life", p, body, init=7)
+        self.assertEqual(self.rt.call(a, "Get"), ("Value", 7))
+        self.rt.stop(a)
+        self.rt.run()
+        sender, type_, payload = self.rt.recv()
+        self.assertEqual((sender, type_, atto.dec_i64(payload)), (a, "Bye", 7))
+        self.assertEqual(self.rt.state(a), atto.STOPPED)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,7 +2,7 @@
 // Conformance scenario for the Node.js binding (mirrors src/tests/test_core.c).
 const test = require('node:test');
 const assert = require('node:assert');
-const { Runtime, Protocol, codec, HOST, ActorState, Control, Status } = require('..');
+const { Runtime, Protocol, codec, HOST, ActorState, Control, Status, ActorRef, encodeValue } = require('..');
 
 const COUNTER = {
   receives: { Inc: 'i64', Get: 'unit', Boom: 'unit' },
@@ -103,5 +103,40 @@ test('.attoabi descriptor', () => {
   assert.strictEqual(j.substrate, 'node');
   assert.strictEqual(j.guest_language, 'javascript');
   assert.strictEqual(j.receives.Inc, 'i64');
+  rt.close();
+});
+
+// ---- merged from PR #1: echo over request/reply with structured values, lifecycle ----
+
+test('echo call with structured values', () => {
+  const rt = new Runtime();
+  const e = rt.spawn('echo', new Protocol({ receives: { Echo: 'value', Ignore: 'unit' }, sends: { Echoed: 'value' } }),
+    (t) => { if (t.type === 'Echo') t.reply('Echoed', { echoed: t.value }); });
+  const msg = { z: [1n, 2.5, 'three', null, true, Buffer.from([0, 255])], a: new ActorRef(e), nested: { k: {} } };
+  const r = rt.call(e, 'Echo', msg);
+  assert.strictEqual(r.type, 'Echoed');
+  assert.deepStrictEqual(r.value, { echoed: msg });
+  assert.ok(r.value.echoed.a instanceof ActorRef);
+  assert.deepStrictEqual(encodeValue({ b: 1n, a: 2n }), encodeValue({ a: 2n, b: 1n }));   // canonical
+  rejects(() => rt.call(e, 'Ignore'), Status.ATTO_E_NO_REPLY);
+  rejects(() => rt.sendRaw(e, 'Echo', [7, 2, 0, 0, 0]), Status.ATTO_E_PAYLOAD);           // truncated map
+  rt.close();
+});
+
+test('lifecycle start and stop', () => {
+  const rt = new Runtime();
+  const p = new Protocol({ receives: { Get: 'unit' }, sends: { Value: 'i64', Bye: 'i64' },
+    fields: { n: ['i64', 0] }, onStart: 'i64', onStop: true });
+  const a = rt.spawn('life', p, (t) => {
+    if (t.isStart) t.setI64('n', t.value);
+    else if (t.isStop) t.send(HOST, 'Bye', t.getI64('n'));
+    else t.reply('Value', t.getI64('n'));
+  }, { init: 7n });
+  assert.deepStrictEqual(rt.call(a, 'Get'), { type: 'Value', value: 7n });
+  rt.stop(a);
+  rt.run();
+  const m = rt.recv();
+  assert.deepStrictEqual([m.sender, m.type, codec.i64.dec(m.payload)], [a, 'Bye', 7n]);
+  assert.strictEqual(rt.state(a), ActorState.STOPPED);
   rt.close();
 });

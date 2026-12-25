@@ -7,7 +7,7 @@ public static class Status
 {
     public const int Ok = 0, Idle = 1, InvalidArg = -1, AbiMismatch = -2, NoSuchActor = -3, Stale = -4,
         NotInTurn = -5, Protocol = -6, Payload = -7, Budget = -8, Admission = -9, Bounds = -10,
-        MailboxFull = -11, Buffer = -12, Ticket = -13, State = -14, GuestFault = -15, NoMemory = -16;
+        MailboxFull = -11, Buffer = -12, Ticket = -13, State = -14, GuestFault = -15, NoMemory = -16, NoReply = -17;
     public const int Running = 1, Failed = 2, Stopped = 3;
     public const int ControlFailed = 1, ControlStopped = 2, ControlDeadLetter = 3, ControlUpgraded = 4, ControlRolledBack = 5;
     public const ulong Host = 0;
@@ -30,6 +30,7 @@ public static class Codec
         "i64" => Le(b => BinaryPrimitives.WriteInt64LittleEndian(b, Convert.ToInt64(v))),
         "f64" => Le(b => BinaryPrimitives.WriteDoubleLittleEndian(b, Convert.ToDouble(v))),
         "utf8" => Encoding.UTF8.GetBytes((string)v!),
+        "value" => Values.Encode(v),
         _ => (byte[])v!,
     };
 
@@ -40,10 +41,99 @@ public static class Codec
         "i64" => BinaryPrimitives.ReadInt64LittleEndian(b),
         "f64" => BinaryPrimitives.ReadDoubleLittleEndian(b),
         "utf8" => Encoding.UTF8.GetString(b),
+        "value" => Values.Decode(b),
         _ => b,
     };
 
     private static byte[] Le(Action<byte[]> w) { var b = new byte[8]; w(b); return b; }
+}
+
+/// <summary>An actor id carried inside a value: an address for mail, not authority.</summary>
+public readonly record struct ActorRef(ulong Id);
+
+/// <summary>
+/// Structured values ("value" kind; canonical encoding in actor.h). Mapping: null, bool,
+/// long/int (i64), double (f64), string, byte[] (bytes), IList (list),
+/// IDictionary with string keys (map; decoded in canonical key order), ActorRef (actor).
+/// </summary>
+public static unsafe class Values
+{
+    public static byte[] Encode(object? v)
+    {
+        var o = new MemoryStream();
+        Write(o, v);
+        return o.ToArray();
+    }
+
+    private static void U32(Stream o, int n) { Span<byte> b = stackalloc byte[4]; BinaryPrimitives.WriteUInt32LittleEndian(b, (uint)n); o.Write(b); }
+
+    private static void Write(Stream o, object? v)
+    {
+        Span<byte> e = stackalloc byte[8];
+        switch (v)
+        {
+            case null: o.WriteByte(0); break;
+            case bool b: o.WriteByte(1); o.WriteByte((byte)(b ? 1 : 0)); break;
+            case ActorRef a: o.WriteByte(8); BinaryPrimitives.WriteUInt64LittleEndian(e, a.Id); o.Write(e); break;
+            case long or int or short or sbyte: o.WriteByte(2); BinaryPrimitives.WriteInt64LittleEndian(e, Convert.ToInt64(v)); o.Write(e); break;
+            case double or float: o.WriteByte(3); BinaryPrimitives.WriteDoubleLittleEndian(e, Convert.ToDouble(v)); o.Write(e); break;
+            case string s: { var b = Encoding.UTF8.GetBytes(s); o.WriteByte(4); U32(o, b.Length); o.Write(b); break; }
+            case byte[] b: o.WriteByte(5); U32(o, b.Length); o.Write(b); break;
+            case System.Collections.IDictionary m:
+            {
+                var es = new List<(byte[] K, object? V)>();
+                foreach (System.Collections.DictionaryEntry de in m) es.Add((Encoding.UTF8.GetBytes((string)de.Key), de.Value));
+                es.Sort((x, y) => x.K.AsSpan().SequenceCompareTo(y.K));   // unsigned bytewise
+                o.WriteByte(7); U32(o, es.Count);
+                foreach (var (k, x) in es) { U32(o, k.Length); o.Write(k); Write(o, x); }
+                break;
+            }
+            case System.Collections.IList l:
+                o.WriteByte(6); U32(o, l.Count);
+                foreach (var x in l) Write(o, x);
+                break;
+            default: throw new ArgumentException($"cannot encode {v.GetType()} as an atto value");
+        }
+    }
+
+    /// <summary>Validates with the core, then decodes.</summary>
+    public static object? Decode(byte[] b)
+    {
+        fixed (byte* p = b) AttoException.Check(Native.atto_value_validate(b.Length == 0 ? null : p, (uint)b.Length), "value");
+        var pos = 0;
+        return Read(b, ref pos);
+    }
+
+    private static object? Read(byte[] b, ref int p)
+    {
+        var tag = b[p++];
+        switch (tag)
+        {
+            case 0: return null;
+            case 1: return b[p++] == 1;
+            case 2: { var v = BinaryPrimitives.ReadInt64LittleEndian(b.AsSpan(p)); p += 8; return v; }
+            case 3: { var v = BinaryPrimitives.ReadDoubleLittleEndian(b.AsSpan(p)); p += 8; return v; }
+            case 8: { var v = new ActorRef(BinaryPrimitives.ReadUInt64LittleEndian(b.AsSpan(p))); p += 8; return v; }
+        }
+        var n = (int)BinaryPrimitives.ReadUInt32LittleEndian(b.AsSpan(p)); p += 4;
+        switch (tag)
+        {
+            case 4: { var s = Encoding.UTF8.GetString(b, p, n); p += n; return s; }
+            case 5: { var r = b.AsSpan(p, n).ToArray(); p += n; return r; }
+            case 6: { var l = new List<object?>(n); for (var i = 0; i < n; i++) l.Add(Read(b, ref p)); return l; }
+            default:
+            {
+                var m = new Dictionary<string, object?>(n);
+                for (var i = 0; i < n; i++)
+                {
+                    var kl = (int)BinaryPrimitives.ReadUInt32LittleEndian(b.AsSpan(p)); p += 4;
+                    var k = Encoding.UTF8.GetString(b, p, kl); p += kl;
+                    m[k] = Read(b, ref p);
+                }
+                return m;
+            }
+        }
+    }
 }
 
 /// <summary>Language-neutral protocol + state schema. Copied by the runtime at spawn.</summary>
@@ -52,6 +142,7 @@ public sealed class Protocol : IDisposable
     internal readonly IntPtr Ptr;
     internal readonly Dictionary<string, string> ReceivesKinds = new(), SendsKinds = new();
     internal readonly Dictionary<string, uint> Fields = new();
+    internal string? StartKind;
 
     public Protocol()
     {
@@ -63,6 +154,11 @@ public sealed class Protocol : IDisposable
     public Protocol Sends(string type, string kind) { AttoException.Check(Native.atto_protocol_sends(Ptr, type, kind), type); SendsKinds[type] = kind; return this; }
     public Protocol State(uint version) { AttoException.Check(Native.atto_protocol_state(Ptr, version), "state"); return this; }
     public Protocol Field(string name, string kind, uint offset) { AttoException.Check(Native.atto_protocol_field(Ptr, name, kind, offset), name); Fields[name] = offset; return this; }
+
+    /// <summary>First turn is a START turn carrying the spawn init (checked against kind).</summary>
+    public Protocol OnStart(string kind) { AttoException.Check(Native.atto_protocol_on_start(Ptr, kind), "on_start"); StartKind = kind; return this; }
+    /// <summary>Stop runs a final STOP turn whose sends are committed.</summary>
+    public Protocol OnStop() { AttoException.Check(Native.atto_protocol_on_stop(Ptr), "on_stop"); return this; }
 
     private bool _disposed;
     public void Dispose() { if (!_disposed) { _disposed = true; Native.atto_protocol_destroy(Ptr); } }
@@ -80,6 +176,8 @@ public sealed unsafe class Turn
     public string Type { get; }
     public byte[] Payload { get; }
     public bool IsMigration => Kind == 1;
+    public bool IsStart => Kind == 2;
+    public bool IsStop => Kind == 3;
 
     internal Turn(Runtime rt, ulong t)
     {
@@ -95,7 +193,7 @@ public sealed unsafe class Turn
         Protocol = rt.ProtocolOf(Self);
     }
 
-    public object? Value => Codec.Decode(IsMigration ? "i64" : Protocol.ReceivesKinds[Type], Payload);
+    public object? Value => Codec.Decode(Kind switch { 1 => "i64", 2 => Protocol.StartKind!, 3 => "unit", _ => Protocol.ReceivesKinds[Type] }, Payload);
 
     public void Send(ulong to, string type, object? value = null)
     {
@@ -103,7 +201,12 @@ public sealed unsafe class Turn
         fixed (byte* p = b) AttoException.Check(Native.atto_turn_send(_s, _t, to, type, b.Length == 0 ? null : p, (uint)b.Length), "turn_send " + type);
     }
 
-    public void Reply(string type, object? value = null) => Send(Sender, type, value);
+    /// <summary>Answers an ask (at most once), or sends back to the sender for ordinary mail.</summary>
+    public void Reply(string type, object? value = null)
+    {
+        var b = Codec.Encode(Protocol.SendsKinds.GetValueOrDefault(type), value);
+        fixed (byte* p = b) AttoException.Check(Native.atto_turn_reply(_s, _t, type, b.Length == 0 ? null : p, (uint)b.Length), "turn_reply " + type);
+    }
 
     private uint Off(string f) => Protocol.Fields.TryGetValue(f, out var o) ? o : throw new AttoException(Status.InvalidArg, "no field " + f);
     public long GetI64(string f) { AttoException.Check(Native.atto_heap_get_i64(_s, _t, Off(f), out var v), "heap_get_i64"); return v; }
@@ -151,6 +254,38 @@ public sealed unsafe class Ticket
 }
 
 public readonly record struct Message(ulong Sender, string Type, byte[] Payload);
+public readonly record struct Reply(string? Type, object? Value);
+
+/// <summary>A one-shot reply ticket, settled exactly once by the core.</summary>
+public sealed unsafe class Ask
+{
+    private readonly Runtime _rt;
+    private readonly ulong _actor;
+    public ulong Id { get; }
+    internal Ask(Runtime rt, ulong id, ulong actor) { _rt = rt; Id = id; _actor = actor; }
+
+    /// <summary>null while pending; the reply once settled; throws AttoException on any other outcome.</summary>
+    public Reply? Poll()
+    {
+        var st = Native.atto_ask_poll(_rt.Sys, Id, out var outcome, null, 0, out var tl, null, 0, out var pl);
+        if (st == Status.Idle) return null;
+        if (st == Status.Buffer)
+        {
+            var tb = new byte[tl + 1];
+            var pb = new byte[pl];
+            fixed (byte* tp = tb) fixed (byte* pp = pb)
+                AttoException.Check(Native.atto_ask_poll(_rt.Sys, Id, out outcome, tp, tl + 1, out tl, pp, pl, out pl), "ask_poll");
+            var type = Encoding.UTF8.GetString(tb, 0, (int)tl);
+            var kind = _rt.TryProtocolOf(_actor)?.SendsKinds.GetValueOrDefault(type) ?? "bytes";
+            return new Reply(type, Codec.Decode(kind, pb));
+        }
+        AttoException.Check(st, "ask_poll");
+        AttoException.Check(outcome, "ask");
+        return new Reply(null, null);
+    }
+
+    public void Cancel() => AttoException.Check(Native.atto_ask_cancel(_rt.Sys, Id), "ask_cancel");
+}
 public readonly record struct Control(ulong Actor, int Kind, int Detail);
 
 /// <summary>
@@ -173,10 +308,17 @@ public sealed unsafe class Runtime : IDisposable
     public static uint AbiVersion { get { Native.Init(); return Native.atto_abi_version(); } }
 
     internal Protocol ProtocolOf(ulong id) => _actors[id].Protocol;
+    internal Protocol? TryProtocolOf(ulong id) => _actors.TryGetValue(id, out var a) ? a.Protocol : null;
 
-    public ulong Spawn(string name, Protocol p, Action<Turn> handler, ulong maxHeap = 64 << 10, uint mailbox = 0, string language = "csharp")
+    /// <param name="init">The START payload when the protocol declares OnStart.</param>
+    public ulong Spawn(string name, Protocol p, Action<Turn> handler, ulong maxHeap = 64 << 10, uint mailbox = 0,
+                       string language = "csharp", object? init = null)
     {
-        AttoException.Check(Native.atto_actor_spawn(Sys, name, language, p.Ptr, maxHeap, mailbox, out var id), "spawn " + name);
+        var ib = p.StartKind is null ? [] : Codec.Encode(p.StartKind, init);
+        ulong id;
+        fixed (byte* ip = ib)
+            AttoException.Check(Native.atto_actor_spawn(Sys, name, language, p.Ptr, ib.Length == 0 ? null : ip, (uint)ib.Length,
+                                                        maxHeap, mailbox, out id), "spawn " + name);
         _actors[id] = (handler, p);
         return id;
     }
@@ -190,6 +332,26 @@ public sealed unsafe class Runtime : IDisposable
 
     public void Send(ulong to, string type, object? value = null) =>
         SendRaw(to, type, Codec.Encode(_actors.TryGetValue(to, out var a) ? a.Protocol.ReceivesKinds.GetValueOrDefault(type) : null, value));
+
+    /// <summary>Request with a one-shot reply ticket; see Call for the blocking form.</summary>
+    public Ask Ask(ulong to, string type, object? value = null)
+    {
+        var b = Codec.Encode(TryProtocolOf(to)?.ReceivesKinds.GetValueOrDefault(type), value);
+        ulong k;
+        fixed (byte* p = b) AttoException.Check(Native.atto_ask(Sys, to, type, b.Length == 0 ? null : p, (uint)b.Length, out k), "ask " + type);
+        return new Ask(this, k, to);
+    }
+
+    /// <summary>Ask, then run turns on this thread until it settles.</summary>
+    public Reply Call(ulong to, string type, object? value = null)
+    {
+        var a = Ask(to, type, value);
+        for (;;)
+        {
+            if (a.Poll() is { } r) return r;
+            if (!RunOnce()) throw new AttoException(Status.State, "call: idle before the ask settled");
+        }
+    }
 
     public void SendRaw(ulong to, string type, byte[] b)
     {

@@ -11,7 +11,7 @@ final class Status
 {
     public const OK = 0, IDLE = 1, INVALID_ARG = -1, ABI_MISMATCH = -2, NO_SUCH_ACTOR = -3, STALE = -4,
         NOT_IN_TURN = -5, PROTOCOL = -6, PAYLOAD = -7, BUDGET = -8, ADMISSION = -9, BOUNDS = -10,
-        MAILBOX_FULL = -11, BUFFER = -12, TICKET = -13, STATE = -14, GUEST_FAULT = -15, NO_MEMORY = -16;
+        MAILBOX_FULL = -11, BUFFER = -12, TICKET = -13, STATE = -14, GUEST_FAULT = -15, NO_MEMORY = -16, NO_REPLY = -17;
     public const RUNNING = 1, FAILED = 2, STOPPED = 3;
     public const CONTROL_FAILED = 1, CONTROL_STOPPED = 2, CONTROL_DEAD_LETTER = 3, CONTROL_UPGRADED = 4, CONTROL_ROLLED_BACK = 5;
     public const HOST = 0;
@@ -69,6 +69,90 @@ final class Native
     }
 }
 
+/** An actor id carried inside a value: an address for mail, not authority. */
+final class ActorRef
+{
+    public function __construct(public readonly int $id) {}
+}
+
+/** Marks a PHP string as raw bytes (otherwise strings encode as UTF-8 str). */
+final class Bytes
+{
+    public function __construct(public readonly string $data) {}
+}
+
+/**
+ * Structured values ("value" kind; canonical encoding in actor.h). Mapping: null, bool,
+ * int (i64), float (f64), string (str), Bytes (bytes), list array (list),
+ * associative array or stdClass (map), ActorRef (actor). Decoded maps are associative
+ * arrays; an empty map decodes to stdClass so it stays distinct from an empty list.
+ */
+final class Values
+{
+    public static function encode(mixed $v): string
+    {
+        return match (true) {
+            $v === null => "\x00",
+            is_bool($v) => "\x01" . ($v ? "\x01" : "\x00"),
+            is_int($v) => "\x02" . pack('P', $v),
+            is_float($v) => "\x03" . pack('e', $v),
+            is_string($v) => "\x04" . pack('V', strlen($v)) . $v,
+            $v instanceof Bytes => "\x05" . pack('V', strlen($v->data)) . $v->data,
+            $v instanceof ActorRef => "\x08" . pack('P', $v->id),
+            is_array($v) && array_is_list($v) && $v !== [] || $v === [] => "\x06" . pack('V', count($v)) . implode('', array_map([self::class, 'encode'], $v)),
+            is_array($v) || $v instanceof \stdClass => self::encodeMap((array)$v),
+            default => throw new \InvalidArgumentException('cannot encode ' . get_debug_type($v) . ' as an atto value'),
+        };
+    }
+
+    private static function encodeMap(array $m): string
+    {
+        $pairs = $m;   // PHP turns numeric string keys into ints: compare them as strings
+        uksort($pairs, static fn($x, $y): int => strcmp((string)$x, (string)$y));   // strcmp is bytewise
+        $out = "\x07" . pack('V', count($pairs));
+        foreach ($pairs as $k => $x) {
+            $k = (string)$k;
+            $out .= pack('V', strlen($k)) . $k . self::encode($x);
+        }
+        return $out;
+    }
+
+    /** Validates with the core, then decodes. */
+    public static function decode(string $b): mixed
+    {
+        [$buf, $n] = Native::bytes($b);
+        Native::check(Native::ffi()->atto_value_validate($buf, $n), 'value');
+        $pos = 0;
+        return self::read($b, $pos);
+    }
+
+    private static function read(string $b, int &$p): mixed
+    {
+        $tag = ord($b[$p++]);
+        switch ($tag) {
+            case 0: return null;
+            case 1: return ord($b[$p++]) === 1;
+            case 2: $v = unpack('P', $b, $p)[1]; $p += 8; return $v;
+            case 3: $v = unpack('e', $b, $p)[1]; $p += 8; return $v;
+            case 8: $v = new ActorRef(unpack('P', $b, $p)[1]); $p += 8; return $v;
+        }
+        $n = unpack('V', $b, $p)[1]; $p += 4;
+        switch ($tag) {
+            case 4: $v = substr($b, $p, $n); $p += $n; return $v;
+            case 5: $v = new Bytes(substr($b, $p, $n)); $p += $n; return $v;
+            case 6: $l = []; for ($i = 0; $i < $n; $i++) { $l[] = self::read($b, $p); } return $l;
+            default:
+                $m = [];
+                for ($i = 0; $i < $n; $i++) {
+                    $kl = unpack('V', $b, $p)[1]; $p += 4;
+                    $k = substr($b, $p, $kl); $p += $kl;
+                    $m[$k] = self::read($b, $p);
+                }
+                return $m === [] ? new \stdClass() : $m;
+        }
+    }
+}
+
 /** Canonical v1 scalar interchange: little-endian; bool is exactly 0/1. */
 final class Codec
 {
@@ -81,6 +165,7 @@ final class Codec
             'i64' => pack('P', (int)$v),         // 64-bit little-endian, two's complement
             'f64' => pack('e', (float)$v),
             'utf8', 'bytes' => (string)$v,
+            'value' => Values::encode($v),
             default => throw new AttoException(Status::INVALID_ARG, "kind $kind"),
         };
     }
@@ -92,6 +177,7 @@ final class Codec
             'bool' => $b === "\x01",
             'i64' => unpack('P', $b)[1],         // PHP ints are signed 64-bit: wraps to negative
             'f64' => unpack('e', $b)[1],
+            'value' => Values::decode($b),
             default => $b,
         };
     }
@@ -101,6 +187,7 @@ final class Protocol
 {
     public readonly \FFI\CData $ptr;
     public array $receives = [], $sends = [], $fields = [];
+    public ?string $startKind = null;
 
     public function __construct()
     {
@@ -131,6 +218,21 @@ final class Protocol
     public function state(int $version): self
     {
         Native::check(Native::ffi()->atto_protocol_state($this->ptr, $version), 'state');
+        return $this;
+    }
+
+    /** First turn is a START turn carrying the spawn init (checked against $kind). */
+    public function onStart(string $kind): self
+    {
+        Native::check(Native::ffi()->atto_protocol_on_start($this->ptr, $kind), 'on_start');
+        $this->startKind = $kind;
+        return $this;
+    }
+
+    /** stop() runs a final STOP turn whose sends are committed. */
+    public function onStop(): self
+    {
+        Native::check(Native::ffi()->atto_protocol_on_stop($this->ptr), 'on_stop');
         return $this;
     }
 
@@ -167,10 +269,13 @@ final class Turn
     }
 
     public function isMigration(): bool { return $this->kind === 1; }
+    public function isStart(): bool { return $this->kind === 2; }
+    public function isStop(): bool { return $this->kind === 3; }
 
     public function value(): mixed
     {
-        return Codec::decode($this->isMigration() ? 'i64' : $this->protocol->receives[$this->type], $this->payload);
+        $kind = match ($this->kind) { 1 => 'i64', 2 => $this->protocol->startKind, 3 => 'unit', default => $this->protocol->receives[$this->type] };
+        return Codec::decode($kind, $this->payload);
     }
 
     public function send(int $to, string $type, mixed $value = null): void
@@ -179,7 +284,12 @@ final class Turn
         Native::check(Native::ffi()->atto_turn_send($this->rt->sys, $this->t, $to, $type, $b, $n), "turn_send $type");
     }
 
-    public function reply(string $type, mixed $value = null): void { $this->send($this->sender, $type, $value); }
+    /** Answers an ask (at most once), or sends back to the sender for ordinary mail. */
+    public function reply(string $type, mixed $value = null): void
+    {
+        [$b, $n] = Native::bytes(Codec::encode($this->protocol->sends[$type] ?? null, $value));
+        Native::check(Native::ffi()->atto_turn_reply($this->rt->sys, $this->t, $type, $b, $n), "turn_reply $type");
+    }
 
     private function off(string $field): int
     {
@@ -246,6 +356,40 @@ final class Ticket
     }
 }
 
+/** A one-shot reply ticket, settled exactly once by the core. */
+final class Ask
+{
+    public function __construct(private Runtime $rt, public readonly int $id, private int $actor) {}
+
+    /** @return ?array{type: ?string, value: mixed} null while pending; throws AttoException on a non-OK outcome. */
+    public function poll(): ?array
+    {
+        $f = Native::ffi();
+        $o = Native::cell('int32_t'); $tl = Native::cell('uint32_t'); $pl = Native::cell('uint32_t');
+        $st = $f->atto_ask_poll($this->rt->sys, $this->id, \FFI::addr($o), null, 0, \FFI::addr($tl), null, 0, \FFI::addr($pl));
+        if ($st === Status::IDLE) {
+            return null;
+        }
+        if ($st === Status::BUFFER) {
+            $tn = $tl->cdata; $pn = $pl->cdata;
+            $tb = $f->new('char[' . ($tn + 1) . ']');
+            $pb = $f->new('uint8_t[' . max($pn, 1) . ']');
+            Native::check($f->atto_ask_poll($this->rt->sys, $this->id, \FFI::addr($o), $tb, $tn + 1, \FFI::addr($tl), $pb, $pn, \FFI::addr($pl)), 'ask_poll');
+            $type = \FFI::string($tb, $tn);
+            $kind = $this->rt->protocolOf($this->actor)->sends[$type] ?? 'bytes';
+            return ['type' => $type, 'value' => Codec::decode($kind, $pn ? \FFI::string($pb, $pn) : '')];
+        }
+        Native::check($st, 'ask_poll');
+        Native::check($o->cdata, 'ask');
+        return ['type' => null, 'value' => null];
+    }
+
+    public function cancel(): void
+    {
+        Native::check(Native::ffi()->atto_ask_cancel($this->rt->sys, $this->id), 'ask_cancel');
+    }
+}
+
 final class Runtime
 {
     public const ABI_MAJOR = 1;
@@ -273,10 +417,12 @@ final class Runtime
 
     public function protocolOf(int $id): Protocol { return $this->actors[$id][1]; }
 
-    public function spawn(string $name, Protocol $p, callable $handler, int $maxHeap = 65536, int $mailbox = 0): int
+    /** $init is the START payload when the protocol declares onStart. */
+    public function spawn(string $name, Protocol $p, callable $handler, int $maxHeap = 65536, int $mailbox = 0, mixed $init = null): int
     {
         $c = Native::cell('uint64_t');
-        Native::check(Native::ffi()->atto_actor_spawn($this->sys, $name, 'php', $p->ptr, $maxHeap, $mailbox, \FFI::addr($c)), "spawn $name");
+        [$ib, $in] = Native::bytes($p->startKind === null ? '' : Codec::encode($p->startKind, $init));
+        Native::check(Native::ffi()->atto_actor_spawn($this->sys, $name, 'php', $p->ptr, $ib, $in, $maxHeap, $mailbox, \FFI::addr($c)), "spawn $name");
         $this->actors[$c->cdata] = [$handler, $p];
         return $c->cdata;
     }
@@ -292,6 +438,30 @@ final class Runtime
     {
         $kind = isset($this->actors[$to]) ? ($this->actors[$to][1]->receives[$type] ?? null) : null;
         $this->sendRaw($to, $type, Codec::encode($kind, $value));
+    }
+
+    /** Request with a one-shot reply ticket; see call() for the blocking form. */
+    public function ask(int $to, string $type, mixed $value = null): Ask
+    {
+        $kind = isset($this->actors[$to]) ? ($this->actors[$to][1]->receives[$type] ?? null) : null;
+        [$b, $n] = Native::bytes(Codec::encode($kind, $value));
+        $k = Native::cell('uint64_t');
+        Native::check(Native::ffi()->atto_ask($this->sys, $to, $type, $b, $n, \FFI::addr($k)), "ask $type");
+        return new Ask($this, $k->cdata, $to);
+    }
+
+    /** ask() then run turns until it settles. @return array{type: ?string, value: mixed} */
+    public function call(int $to, string $type, mixed $value = null): array
+    {
+        $a = $this->ask($to, $type, $value);
+        for (;;) {
+            if (($r = $a->poll()) !== null) {
+                return $r;
+            }
+            if (!$this->runOnce()) {
+                throw new AttoException(Status::STATE, 'call: idle before the ask settled');
+            }
+        }
     }
 
     public function sendRaw(int $to, string $type, string $bytes): void

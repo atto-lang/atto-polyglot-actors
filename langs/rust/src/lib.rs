@@ -6,7 +6,7 @@
 
 pub mod sys;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString};
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -36,6 +36,7 @@ pub mod status {
     pub const STATE: i32 = -14;
     pub const GUEST_FAULT: i32 = -15;
     pub const NO_MEMORY: i32 = -16;
+    pub const NO_REPLY: i32 = -17;
 }
 
 pub mod actor_state {
@@ -81,6 +82,84 @@ fn cstr(s: &str) -> Result<CString> {
     CString::new(s).map_err(|_| Error { status: status::INVALID_ARG, what: format!("NUL in {s:?}") })
 }
 
+/// A structured value (the `"value"` kind). `BTreeMap<String, _>` orders keys by
+/// bytes, which is exactly the canonical map order, so encoding is canonical.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Data {
+    Nil,
+    Bool(bool),
+    I64(i64),
+    F64(f64),
+    Str(String),
+    Bytes(Vec<u8>),
+    List(Vec<Data>),
+    Map(BTreeMap<String, Data>),
+    /// An actor id: an address for mail, not authority.
+    Actor(ActorId),
+}
+
+impl Data {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut o = Vec::new();
+        self.write(&mut o);
+        o
+    }
+
+    fn write(&self, o: &mut Vec<u8>) {
+        let u32le = |o: &mut Vec<u8>, n: usize| o.extend_from_slice(&(n as u32).to_le_bytes());
+        match self {
+            Data::Nil => o.push(0),
+            Data::Bool(b) => o.extend_from_slice(&[1, *b as u8]),
+            Data::I64(v) => { o.push(2); o.extend_from_slice(&v.to_le_bytes()); }
+            Data::F64(v) => { o.push(3); o.extend_from_slice(&v.to_le_bytes()); }
+            Data::Str(s) => { o.push(4); u32le(o, s.len()); o.extend_from_slice(s.as_bytes()); }
+            Data::Bytes(b) => { o.push(5); u32le(o, b.len()); o.extend_from_slice(b); }
+            Data::List(l) => { o.push(6); u32le(o, l.len()); for d in l { d.write(o); } }
+            Data::Map(m) => {
+                o.push(7);
+                u32le(o, m.len());
+                for (k, d) in m { u32le(o, k.len()); o.extend_from_slice(k.as_bytes()); d.write(o); }
+            }
+            Data::Actor(id) => { o.push(8); o.extend_from_slice(&id.to_le_bytes()); }
+        }
+    }
+
+    /// Validates with the core, then decodes.
+    pub fn decode(b: &[u8]) -> Result<Data> {
+        check(unsafe { sys::atto_value_validate(b.as_ptr(), b.len() as u32) }, "value")?;
+        let mut p = 0usize;
+        Ok(Self::read(b, &mut p))
+    }
+
+    fn read(b: &[u8], p: &mut usize) -> Data {  // input already validated by the core
+        let tag = b[*p];
+        *p += 1;
+        let take = |p: &mut usize, n: usize| { let s = *p; *p += n; s..s + n };
+        let rd8 = |p: &mut usize| -> [u8; 8] { b[take(p, 8)].try_into().unwrap() };
+        let rd32 = |p: &mut usize| -> usize { u32::from_le_bytes(b[take(p, 4)].try_into().unwrap()) as usize };
+        match tag {
+            0 => Data::Nil,
+            1 => { let v = b[*p] == 1; *p += 1; Data::Bool(v) }
+            2 => Data::I64(i64::from_le_bytes(rd8(p))),
+            3 => Data::F64(f64::from_le_bytes(rd8(p))),
+            8 => Data::Actor(u64::from_le_bytes(rd8(p))),
+            4 => { let n = rd32(p); Data::Str(String::from_utf8(b[take(p, n)].to_vec()).unwrap()) }
+            5 => { let n = rd32(p); Data::Bytes(b[take(p, n)].to_vec()) }
+            6 => { let n = rd32(p); Data::List((0..n).map(|_| Self::read(b, p)).collect()) }
+            _ => {
+                let n = rd32(p);
+                let mut m = BTreeMap::new();
+                for _ in 0..n {
+                    let kl = rd32(p);
+                    let k = String::from_utf8(b[take(p, kl)].to_vec()).unwrap();
+                    m.insert(k, Self::read(b, p));
+                }
+                Data::Map(m)
+            }
+        }
+    }
+}
+
 /// A value of the v1 neutral type contract.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -90,6 +169,7 @@ pub enum Value {
     F64(f64),
     Utf8(String),
     Bytes(Vec<u8>),
+    Data(Data),
 }
 
 impl Value {
@@ -102,6 +182,7 @@ impl Value {
             Value::F64(v) => v.to_le_bytes().to_vec(),
             Value::Utf8(s) => s.as_bytes().to_vec(),
             Value::Bytes(b) => b.clone(),
+            Value::Data(d) => d.encode(),
         }
     }
 
@@ -113,6 +194,7 @@ impl Value {
             "i64" => Value::I64(i64::from_le_bytes(b.try_into().map_err(|_| bad())?)),
             "f64" => Value::F64(f64::from_le_bytes(b.try_into().map_err(|_| bad())?)),
             "utf8" => Value::Utf8(String::from_utf8(b.to_vec()).map_err(|_| bad())?),
+            "value" => Value::Data(Data::decode(b)?),
             _ => Value::Bytes(b.to_vec()),
         })
     }
@@ -132,13 +214,14 @@ pub struct Protocol {
     receives: HashMap<String, String>,
     sends: HashMap<String, String>,
     fields: HashMap<String, u32>,
+    start_kind: Option<String>,
 }
 
 impl Protocol {
     pub fn new() -> Result<Self> {
         let mut raw = ptr::null_mut();
         check(unsafe { sys::atto_protocol_create(&mut raw) }, "protocol_create")?;
-        Ok(Protocol { raw, receives: HashMap::new(), sends: HashMap::new(), fields: HashMap::new() })
+        Ok(Protocol { raw, receives: HashMap::new(), sends: HashMap::new(), fields: HashMap::new(), start_kind: None })
     }
 
     pub fn receives(mut self, ty: &str, kind: &str) -> Result<Self> {
@@ -155,6 +238,19 @@ impl Protocol {
 
     pub fn state(self, version: u32) -> Result<Self> {
         check(unsafe { sys::atto_protocol_state(self.raw, version) }, "state")?;
+        Ok(self)
+    }
+
+    /// First turn is a START turn carrying the spawn init (checked against `kind`).
+    pub fn on_start(mut self, kind: &str) -> Result<Self> {
+        check(unsafe { sys::atto_protocol_on_start(self.raw, cstr(kind)?.as_ptr()) }, "on_start")?;
+        self.start_kind = Some(kind.into());
+        Ok(self)
+    }
+
+    /// `stop()` runs a final STOP turn whose sends are committed.
+    pub fn on_stop(self) -> Result<Self> {
+        check(unsafe { sys::atto_protocol_on_stop(self.raw) }, "on_stop")?;
         Ok(self)
     }
 
@@ -200,9 +296,22 @@ impl<'a> Turn<'a> {
         self.kind == 1
     }
 
-    /// The payload decoded per the declared receive kind.
+    pub fn is_start(&self) -> bool {
+        self.kind == 2
+    }
+
+    pub fn is_stop(&self) -> bool {
+        self.kind == 3
+    }
+
+    /// The payload decoded per the declared kind (receives, START init, MIGRATE version).
     pub fn value(&self) -> Result<Value> {
-        let kind = if self.is_migration() { "i64" } else { self.protocol.receives.get(&self.ty).map(String::as_str).unwrap_or("bytes") };
+        let kind = match self.kind {
+            1 => "i64",
+            2 => self.protocol.start_kind.as_deref().unwrap_or("bytes"),
+            3 => "unit",
+            _ => self.protocol.receives.get(&self.ty).map(String::as_str).unwrap_or("bytes"),
+        };
         Value::decode(kind, &self.payload)
     }
 
@@ -211,8 +320,10 @@ impl<'a> Turn<'a> {
         check(unsafe { sys::atto_turn_send(self.s, self.t, to, cstr(ty)?.as_ptr(), b.as_ptr(), b.len() as u32) }, ty)
     }
 
+    /// Answers an ask (at most once), or sends back to the sender for ordinary mail.
     pub fn reply(&mut self, ty: &str, v: Value) -> Result<()> {
-        self.send(self.sender, ty, v)
+        let b = v.encode();
+        check(unsafe { sys::atto_turn_reply(self.s, self.t, cstr(ty)?.as_ptr(), b.as_ptr(), b.len() as u32) }, ty)
     }
 
     fn off(&self, field: &str) -> Result<u32> {
@@ -292,6 +403,19 @@ impl Ticket {
 
 pub type Handler = Box<dyn FnMut(&mut Turn) -> std::result::Result<(), Box<dyn std::error::Error>>>;
 
+/// A one-shot reply ticket, settled exactly once by the core.
+#[derive(Debug, Clone, Copy)]
+pub struct Ask {
+    pub id: u64,
+    actor: ActorId,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reply {
+    pub ty: String,
+    pub value: Value,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Message {
     pub sender: ActorId,
@@ -336,8 +460,18 @@ impl Runtime {
     where
         F: FnMut(&mut Turn) -> std::result::Result<(), Box<dyn std::error::Error>> + 'static,
     {
+        self.spawn_with_init(name, protocol, max_heap, Value::Unit, handler)
+    }
+
+    /// `init` is the START payload when the protocol declares `on_start`.
+    pub fn spawn_with_init<F>(&mut self, name: &str, protocol: Protocol, max_heap: u64, init: Value, handler: F) -> Result<ActorId>
+    where
+        F: FnMut(&mut Turn) -> std::result::Result<(), Box<dyn std::error::Error>> + 'static,
+    {
         let mut id = 0;
-        check(unsafe { sys::atto_actor_spawn(self.raw(), cstr(name)?.as_ptr(), c"rust".as_ptr(), protocol.raw, max_heap, 0, &mut id) }, name)?;
+        let ib = init.encode();
+        check(unsafe { sys::atto_actor_spawn(self.raw(), cstr(name)?.as_ptr(), c"rust".as_ptr(), protocol.raw,
+                                             ib.as_ptr(), ib.len() as u32, max_heap, 0, &mut id) }, name)?;
         self.actors.insert(id, Slot { handler: Box::new(handler), protocol, previous: None });
         Ok(id)
     }
@@ -358,6 +492,55 @@ impl Runtime {
 
     pub fn send(&self, to: ActorId, ty: &str, v: Value) -> Result<()> {
         self.send_raw(to, ty, &v.encode())
+    }
+
+    /// Request with a one-shot reply ticket. See [`Runtime::call`] for the blocking form.
+    pub fn ask(&self, to: ActorId, ty: &str, v: Value) -> Result<Ask> {
+        let b = v.encode();
+        let mut k = 0;
+        check(unsafe { sys::atto_ask(self.raw(), to, cstr(ty)?.as_ptr(), b.as_ptr(), b.len() as u32, &mut k) }, ty)?;
+        Ok(Ask { id: k, actor: to })
+    }
+
+    /// `Ok(None)` while pending; `Ok(Some(reply))` once replied; `Err` with the outcome otherwise
+    /// (`NO_REPLY`, `GUEST_FAULT`, `STALE`, ...).
+    pub fn poll(&self, ask: &Ask) -> Result<Option<Reply>> {
+        let (mut outcome, mut tl, mut pl) = (0i32, 0u32, 0u32);
+        let st = unsafe { sys::atto_ask_poll(self.raw(), ask.id, &mut outcome, ptr::null_mut(), 0, &mut tl, ptr::null_mut(), 0, &mut pl) };
+        if st == status::IDLE {
+            return Ok(None);
+        }
+        if st == status::BUFFER {
+            let mut tb = vec![0u8; tl as usize + 1];
+            let mut payload = vec![0u8; pl as usize];
+            check(unsafe { sys::atto_ask_poll(self.raw(), ask.id, &mut outcome, tb.as_mut_ptr().cast(), tl + 1, &mut tl,
+                                              payload.as_mut_ptr(), pl, &mut pl) }, "ask_poll")?;
+            tb.truncate(tl as usize);
+            let ty = String::from_utf8(tb).unwrap_or_default();
+            let kind = self.actors.get(&ask.actor).and_then(|s| s.protocol.sends.get(&ty)).map(String::as_str).unwrap_or("bytes");
+            let value = Value::decode(kind, &payload)?;
+            return Ok(Some(Reply { ty, value }));
+        }
+        check(st, "ask_poll")?;
+        check(outcome, "ask")?;
+        Ok(Some(Reply { ty: String::new(), value: Value::Unit }))
+    }
+
+    pub fn cancel(&self, ask: &Ask) -> Result<()> {
+        check(unsafe { sys::atto_ask_cancel(self.raw(), ask.id) }, "ask_cancel")
+    }
+
+    /// `ask` then run turns on this thread until it settles.
+    pub fn call(&mut self, to: ActorId, ty: &str, v: Value) -> Result<Reply> {
+        let ask = self.ask(to, ty, v)?;
+        loop {
+            if let Some(r) = self.poll(&ask)? {
+                return Ok(r);
+            }
+            if !self.run_once()? {
+                return Err(Error { status: status::STATE, what: "call: idle before the ask settled".into() });
+            }
+        }
     }
 
     pub fn send_raw(&self, to: ActorId, ty: &str, b: &[u8]) -> Result<()> {

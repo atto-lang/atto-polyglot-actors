@@ -122,3 +122,49 @@ fn attoabi_descriptor() {
     let j = rt.abi_json(a).unwrap();
     assert!(j.contains("\"guest_language\":\"rust\""), "{j}");
 }
+
+// ---- merged from PR #1: echo over request/reply with structured values, lifecycle ----
+
+#[test]
+fn echo_call_with_structured_values() {
+    use std::collections::BTreeMap;
+    let mut rt = Runtime::new("native", 64 << 20).unwrap();
+    let p = Protocol::new().unwrap().receives("Echo", "value").unwrap().receives("Ignore", "unit").unwrap()
+        .sends("Echoed", "value").unwrap();
+    let e = rt.spawn("echo", p, 4096, |t| {
+        if t.ty == "Echo" {
+            let Value::Data(d) = t.value()? else { return Err("not data".into()) };
+            t.reply("Echoed", Value::Data(Data::Map(BTreeMap::from([("echoed".to_string(), d)]))))?;
+        }
+        Ok(())
+    }).unwrap();
+    let msg = Data::Map(BTreeMap::from([
+        ("z".to_string(), Data::List(vec![Data::I64(1), Data::F64(2.5), Data::Str("three".into()), Data::Nil, Data::Bool(true), Data::Bytes(vec![0, 255])])),
+        ("a".to_string(), Data::Actor(e)),
+        ("nested".to_string(), Data::Map(BTreeMap::from([("k".to_string(), Data::Map(BTreeMap::new()))]))),
+    ]));
+    let r = rt.call(e, "Echo", Value::Data(msg.clone())).unwrap();
+    assert_eq!(r.ty, "Echoed");
+    assert_eq!(r.value, Value::Data(Data::Map(BTreeMap::from([("echoed".to_string(), msg)]))));
+    assert_eq!(rt.call(e, "Ignore", Value::Unit).unwrap_err().status, status::NO_REPLY);
+    assert_eq!(rt.send_raw(e, "Echo", &[7, 2, 0, 0, 0]).unwrap_err().status, status::PAYLOAD);
+}
+
+#[test]
+fn lifecycle_start_and_stop() {
+    let mut rt = Runtime::new("native", 64 << 20).unwrap();
+    let p = Protocol::new().unwrap().receives("Get", "unit").unwrap().sends("Value", "i64").unwrap().sends("Bye", "i64").unwrap()
+        .field("n", "i64", 0).unwrap().on_start("i64").unwrap().on_stop().unwrap();
+    let a = rt.spawn_with_init("life", p, 4096, Value::I64(7), |t| {
+        if t.is_start() { let v = t.value()?.as_i64().unwrap(); t.set_i64("n", v)?; }
+        else if t.is_stop() { let n = t.get_i64("n")?; t.send(HOST, "Bye", Value::I64(n))?; }
+        else { let n = t.get_i64("n")?; t.reply("Value", Value::I64(n))?; }
+        Ok(())
+    }).unwrap();
+    assert_eq!(rt.call(a, "Get", Value::Unit).unwrap(), Reply { ty: "Value".into(), value: Value::I64(7) });
+    rt.stop(a).unwrap();
+    rt.run().unwrap();
+    let m = rt.recv().unwrap().unwrap();
+    assert_eq!((m.sender, m.ty.as_str(), i64_of(&m)), (a, "Bye", 7));
+    assert_eq!(rt.state(a).unwrap(), actor_state::STOPPED);
+}

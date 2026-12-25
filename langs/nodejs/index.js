@@ -13,7 +13,7 @@ const STATUS = {
   [-3]: 'ATTO_E_NO_SUCH_ACTOR', [-4]: 'ATTO_E_STALE', [-5]: 'ATTO_E_NOT_IN_TURN',
   [-6]: 'ATTO_E_PROTOCOL', [-7]: 'ATTO_E_PAYLOAD', [-8]: 'ATTO_E_BUDGET', [-9]: 'ATTO_E_ADMISSION',
   [-10]: 'ATTO_E_BOUNDS', [-11]: 'ATTO_E_MAILBOX_FULL', [-12]: 'ATTO_E_BUFFER', [-13]: 'ATTO_E_TICKET',
-  [-14]: 'ATTO_E_STATE', [-15]: 'ATTO_E_GUEST_FAULT', [-16]: 'ATTO_E_NO_MEMORY',
+  [-14]: 'ATTO_E_STATE', [-15]: 'ATTO_E_GUEST_FAULT', [-16]: 'ATTO_E_NO_MEMORY', [-17]: 'ATTO_E_NO_REPLY',
 };
 const S = Object.fromEntries(Object.entries(STATUS).map(([k, v]) => [v, Number(k)]));
 const HOST = 0n;
@@ -28,6 +28,66 @@ class AttoError extends Error {
 }
 const check = (st, what) => { if (st !== S.ATTO_OK) throw new AttoError(st, what); };
 
+// Structured values ("value" kind; canonical encoding in actor.h).
+// JS mapping: null/undefined <-> nil, boolean, BigInt <-> i64, number <-> f64, string,
+// Uint8Array/Buffer <-> bytes, Array <-> list, plain object <-> map, ActorRef <-> actor.
+class ActorRef {
+  constructor(id) { this.id = BigInt(id); }
+}
+
+function encodeValue(v) {
+  const parts = [];
+  const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); parts.push(b); };
+  const w = (x) => {
+    if (x === null || x === undefined) parts.push(Buffer.from([0]));
+    else if (typeof x === 'boolean') parts.push(Buffer.from([1, x ? 1 : 0]));
+    else if (typeof x === 'bigint') { const b = Buffer.alloc(9); b[0] = 2; b.writeBigInt64LE(x, 1); parts.push(b); }
+    else if (typeof x === 'number') { const b = Buffer.alloc(9); b[0] = 3; b.writeDoubleLE(x, 1); parts.push(b); }
+    else if (typeof x === 'string') { const s = Buffer.from(x, 'utf8'); parts.push(Buffer.from([4])); u32(s.length); parts.push(s); }
+    else if (x instanceof ActorRef) { const b = Buffer.alloc(9); b[0] = 8; b.writeBigUInt64LE(x.id, 1); parts.push(b); }
+    else if (x instanceof Uint8Array) { parts.push(Buffer.from([5])); u32(x.length); parts.push(Buffer.from(x)); }
+    else if (Array.isArray(x)) { parts.push(Buffer.from([6])); u32(x.length); x.forEach(w); }
+    else if (typeof x === 'object') {
+      const entries = Object.entries(x).map(([k, val]) => [Buffer.from(k, 'utf8'), val])
+        .sort((a, b) => Buffer.compare(a[0], b[0]));
+      parts.push(Buffer.from([7])); u32(entries.length);
+      for (const [k, val] of entries) { u32(k.length); parts.push(k); w(val); }
+    } else throw new TypeError(`cannot encode ${typeof x} as an atto value`);
+  };
+  w(v);
+  return Buffer.concat(parts);
+}
+
+function decodeValue(buf) {
+  const b = Buffer.from(buf);
+  check(native.valueValidate(b), 'value');   // the core is the validator
+  let p = 0;
+  const r = () => {
+    const tag = b[p++];
+    switch (tag) {
+      case 0: return null;
+      case 1: return b[p++] === 1;
+      case 2: { const v = b.readBigInt64LE(p); p += 8; return v; }
+      case 3: { const v = b.readDoubleLE(p); p += 8; return v; }
+      case 8: { const v = new ActorRef(b.readBigUInt64LE(p)); p += 8; return v; }
+      default: {
+        const n = b.readUInt32LE(p); p += 4;
+        if (tag === 4) { const v = b.toString('utf8', p, p + n); p += n; return v; }
+        if (tag === 5) { const v = Buffer.from(b.subarray(p, p + n)); p += n; return v; }
+        if (tag === 6) { const out = []; for (let i = 0; i < n; i++) out.push(r()); return out; }
+        const out = {};
+        for (let i = 0; i < n; i++) {
+          const kl = b.readUInt32LE(p); p += 4;
+          const k = b.toString('utf8', p, p + kl); p += kl;
+          out[k] = r();
+        }
+        return out;
+      }
+    }
+  };
+  return r();
+}
+
 // Canonical scalar codecs (ffi-boundary v1): little-endian, bool is exactly 0/1.
 const codec = {
   unit: { enc: () => Buffer.alloc(0), dec: () => undefined },
@@ -36,12 +96,13 @@ const codec = {
   f64: { enc: (v) => { const b = Buffer.alloc(8); b.writeDoubleLE(v); return b; }, dec: (b) => b.readDoubleLE(0) },
   utf8: { enc: (v) => Buffer.from(String(v), 'utf8'), dec: (b) => b.toString('utf8') },
   bytes: { enc: (v) => Buffer.from(v || []), dec: (b) => Buffer.from(b) },
+  value: { enc: encodeValue, dec: decodeValue },
 };
 // Undeclared types pass raw bytes so the core is the one that rejects them.
 const encode = (kind, v) => (kind ? codec[kind].enc(v) : Buffer.from(v || []));
 
 class Protocol {
-  constructor({ receives = {}, sends = {}, stateVersion = 1, fields = {} } = {}) {
+  constructor({ receives = {}, sends = {}, stateVersion = 1, fields = {}, onStart = null, onStop = false } = {}) {
     const [st, p] = native.protocolCreate();
     check(st, 'protocolCreate');
     this._p = p;
@@ -50,7 +111,12 @@ class Protocol {
     for (const [t, k] of Object.entries(sends)) this.sends(t, k);
     this.state(stateVersion);
     for (const [n, [k, off]] of Object.entries(fields)) this.field(n, k, off);
+    this.startKind = null;
+    if (onStart) this.onStart(onStart);
+    if (onStop) this.onStop();
   }
+  onStart(kind) { check(native.protocolOnStart(this._p, kind), 'onStart'); this.startKind = kind; return this; }
+  onStop() { check(native.protocolOnStop(this._p), 'onStop'); return this; }
   receives(type, kind) { check(native.protocolReceives(this._p, type, kind), `receives ${type}`); this.receivesKinds[type] = kind; return this; }
   sends(type, kind) { check(native.protocolSends(this._p, type, kind), `sends ${type}`); this.sendsKinds[type] = kind; return this; }
   state(v) { check(native.protocolState(this._p, v), 'state'); return this; }
@@ -68,12 +134,17 @@ class Turn {
     this.proto = rt._protocols.get(self);
   }
   get isMigration() { return this.kind === 1; }
+  get isStart() { return this.kind === 2; }
+  get isStop() { return this.kind === 3; }
   get value() {
-    const kind = this.isMigration ? 'i64' : this.proto.receivesKinds[this.type];
+    const kind = [null, 'i64', this.proto.startKind, 'unit'][this.kind] || this.proto.receivesKinds[this.type];
     return codec[kind].dec(this.payload);
   }
   send(to, type, value) { check(native.turnSend(this._s, this._t, to, type, encode(this.proto.sendsKinds[type], value)), `turnSend ${type}`); }
-  reply(type, value) { this.send(this.sender, type, value); }
+  // Answers an ask (at most once), or sends back to the sender for ordinary mail.
+  reply(type, value) {
+    check(native.turnReply(this._s, this._t, type, encode(this.proto.sendsKinds[type], value)), `turnReply ${type}`);
+  }
   _off(where) { return typeof where === 'string' ? this.proto.fields[where][1] : where; }
   _get(where, k) { const [st, v] = native.heapGet(this._s, this._t, this._off(where), HEAP[k]); check(st, `heapGet ${k}`); return v; }
   _set(where, k, v) { check(native.heapSet(this._s, this._t, this._off(where), HEAP[k], v), `heapSet ${k}`); }
@@ -106,8 +177,9 @@ class Runtime {
     this._handlers = new Map(); this._protocols = new Map(); this._previous = new Map();
   }
   close() { if (this._s) { native.systemDestroy(this._s); this._s = null; } }
-  spawn(name, protocol, handler, { maxHeap = 64 << 10, mailbox = 0 } = {}) {
-    const [st, id] = native.actorSpawn(this._s, name, 'javascript', protocol._p, BigInt(maxHeap), mailbox);
+  spawn(name, protocol, handler, { maxHeap = 64 << 10, mailbox = 0, init } = {}) {
+    const initBytes = protocol.startKind ? encode(protocol.startKind, init) : Buffer.alloc(0);
+    const [st, id] = native.actorSpawn(this._s, name, 'javascript', protocol._p, initBytes, BigInt(maxHeap), mailbox);
     check(st, `spawn ${name}`);
     this._handlers.set(id, handler); this._protocols.set(id, protocol);
     return id;
@@ -120,6 +192,35 @@ class Runtime {
   send(to, type, value) {
     const p = this._protocols.get(to);
     check(native.send(this._s, to, type, encode(p && p.receivesKinds[type], value)), `send ${type}`);
+  }
+  // Request with a one-shot reply ticket. poll(): null while pending, {type, value} once replied,
+  // throws AttoError with the outcome otherwise (ATTO_E_NO_REPLY, ATTO_E_GUEST_FAULT, ...).
+  ask(to, type, value) {
+    const p = this._protocols.get(to);
+    const [st, k] = native.ask(this._s, to, type, encode(p && p.receivesKinds[type], value));
+    check(st, `ask ${type}`);
+    return {
+      id: k,
+      poll: () => {
+        const [pst, outcome, rtype, payload] = native.askPoll(this._s, k);
+        if (pst === S.ATTO_IDLE) return null;
+        check(pst, 'askPoll');
+        check(outcome, 'ask');
+        const proto = this._protocols.get(to);
+        const kind = (proto && proto.sendsKinds[rtype]) || 'bytes';
+        return { type: rtype, value: codec[kind].dec(payload) };
+      },
+      cancel: () => check(native.askCancel(this._s, k), 'askCancel'),
+    };
+  }
+  // ask() then run turns on this thread until it settles.
+  call(to, type, value) {
+    const a = this.ask(to, type, value);
+    for (;;) {
+      const r = a.poll();
+      if (r) return r;
+      if (!this.runOnce()) throw new AttoError(S.ATTO_E_STATE, 'call: idle before the ask settled');
+    }
   }
   sendRaw(to, type, bytes) { check(native.send(this._s, to, type, Buffer.from(bytes)), `send ${type}`); }
   stop(actor) { check(native.actorStop(this._s, actor), 'stop'); }
@@ -164,6 +265,6 @@ class Runtime {
 }
 
 module.exports = {
-  Runtime, Protocol, Turn, AttoError, codec, HOST, ActorState, Control, Status: S,
+  Runtime, Protocol, Turn, AttoError, codec, HOST, ActorState, Control, Status: S, ActorRef, encodeValue, decodeValue,
   abiVersion: native.abiVersion,
 };

@@ -95,10 +95,20 @@ static ERL_NIF_TERM n_protocol_state(ErlNifEnv *env, int argc, const ERL_NIF_TER
 static ERL_NIF_TERM n_protocol_field(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc; PROTO(0, p); STR(1, n); STR(2, k); U32(3, off); return status(env, atto_protocol_field(p, n, k, off));
 }
+static ERL_NIF_TERM n_protocol_on_start(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc; PROTO(0, p); STR(1, k); return status(env, atto_protocol_on_start(p, k));
+}
+static ERL_NIF_TERM n_protocol_on_stop(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc; PROTO(0, p); return status(env, atto_protocol_on_stop(p));
+}
+static ERL_NIF_TERM n_value_validate(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc; BIN(0, b); return status(env, atto_value_validate(b.data, (uint32_t)b.size));
+}
+/* actor_spawn(Sys, Name, Proto, Init, MaxHeap, Mailbox) */
 static ERL_NIF_TERM n_actor_spawn(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
-    (void)argc; SYS(0, s); STR(1, name); PROTO(2, p); U64(3, heap); U32(4, mbox);
+    (void)argc; SYS(0, s); STR(1, name); PROTO(2, p); BIN(3, init); U64(4, heap); U32(5, mbox);
     atto_actor_id id = 0;
-    atto_status st = atto_actor_spawn(s, name, "erlang", p, heap, mbox, &id);
+    atto_status st = atto_actor_spawn(s, name, "erlang", p, init.data, (uint32_t)init.size, heap, mbox, &id);
     return st ? status(env, st) : ok2(env, u64(env, id));
 }
 static ERL_NIF_TERM n_actor_stop(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
@@ -124,6 +134,33 @@ static ERL_NIF_TERM n_actor_abi_json(ErlNifEnv *env, int argc, const ERL_NIF_TER
 static ERL_NIF_TERM n_send(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc; SYS(0, s); U64(1, to); STR(2, ty); BIN(3, b);
     return status(env, atto_send(s, to, ty, b.data, (uint32_t)b.size));
+}
+static ERL_NIF_TERM n_ask(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc; SYS(0, s); U64(1, to); STR(2, ty); BIN(3, b); atto_ask_id k = 0;
+    atto_status st = atto_ask(s, to, ty, b.data, (uint32_t)b.size, &k);
+    return st ? status(env, st) : ok2(env, u64(env, k));
+}
+/* pending | {ok, Outcome, Type, Payload} | {error, Status} */
+static ERL_NIF_TERM n_ask_poll(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc; SYS(0, s); U64(1, k); int32_t outcome = 0; uint32_t tl = 0, pl = 0;
+    atto_status st = atto_ask_poll(s, k, &outcome, NULL, 0, &tl, NULL, 0, &pl);
+    if (st == ATTO_IDLE) return enif_make_atom(env, "pending");
+    if (st == ATTO_OK) return enif_make_tuple4(env, A_OK, enif_make_int(env, outcome), bin(env, "", 0), bin(env, "", 0));
+    if (st != ATTO_E_BUFFER) return status(env, st);
+    char *tb = enif_alloc(tl + 1);
+    ERL_NIF_TERM payload; unsigned char *pb = enif_make_new_binary(env, pl, &payload);
+    st = atto_ask_poll(s, k, &outcome, tb, tl + 1, &tl, pl ? pb : NULL, pl, &pl);
+    ERL_NIF_TERM type = bin(env, tb, tl);
+    enif_free(tb);
+    if (st) return status(env, st);
+    return enif_make_tuple4(env, A_OK, enif_make_int(env, outcome), type, payload);
+}
+static ERL_NIF_TERM n_ask_cancel(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc; SYS(0, s); U64(1, k); return status(env, atto_ask_cancel(s, k));
+}
+static ERL_NIF_TERM n_turn_reply(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc; SYS(0, s); U64(1, t); STR(2, ty); BIN(3, b);
+    return status(env, atto_turn_reply(s, t, ty, b.data, (uint32_t)b.size));
 }
 static ERL_NIF_TERM n_next_turn(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc; SYS(0, s); atto_turn_id t = 0;
@@ -210,7 +247,10 @@ static ErlNifFunc funcs[] = {
     {"system_destroy", 1, n_system_destroy, 0}, {"system_stats", 1, n_system_stats, 0},
     {"protocol_create", 0, n_protocol_create, 0}, {"protocol_receives", 3, n_protocol_receives, 0},
     {"protocol_sends", 3, n_protocol_sends, 0}, {"protocol_state", 2, n_protocol_state, 0},
-    {"protocol_field", 4, n_protocol_field, 0}, {"actor_spawn", 5, n_actor_spawn, 0},
+    {"protocol_field", 4, n_protocol_field, 0}, {"actor_spawn", 6, n_actor_spawn, 0},
+    {"protocol_on_start", 2, n_protocol_on_start, 0}, {"protocol_on_stop", 1, n_protocol_on_stop, 0},
+    {"value_validate", 1, n_value_validate, 0}, {"ask", 4, n_ask, 0}, {"ask_poll", 2, n_ask_poll, 0},
+    {"ask_cancel", 2, n_ask_cancel, 0}, {"turn_reply", 4, n_turn_reply, 0},
     {"actor_stop", 2, n_actor_stop, 0}, {"actor_state", 2, n_actor_state, 0},
     {"actor_upgrade", 3, n_actor_upgrade, 0}, {"actor_abi_json", 2, n_actor_abi_json, 0},
     {"send", 4, n_send, 0}, {"next_turn", 1, n_next_turn, 0}, {"turn_open", 2, n_turn_open, 0},

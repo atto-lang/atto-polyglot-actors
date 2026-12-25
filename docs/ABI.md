@@ -40,15 +40,34 @@ unless another document is named.
 | 4 No authority | Guests name no library, symbol or runtime; the supervisor (host program) creates the system and spawns actors. |
 | 5 Upgrade semantics | `atto_actor_upgrade` drains via a MIGRATE turn that runs before queued mail; a commit dead-letters unconvertible mail; a failure restores the heap byte-for-byte (`test_hot_upgrade`, §6.5). |
 
+## Structured values, request/reply, lifecycle
+
+These adapt ideas from the console scaffold ([PR #1](https://github.com/atto-lang/atto-polyglot-actors/pull/1), `atto/abi.h`) to this ABI's rules:
+
+| PR #1 idea | Here | Why it changed shape |
+| --- | --- | --- |
+| 16-byte tagged `atto_value_t` with borrowed list/map views | `"value"` payload kind: a serialized, length-prefixed canonical encoding (`ATTO_VALUE_*` tags in actor.h), validated by `atto_value_validate` and on every send | A borrowed pointer crossing the boundary breaks copy-only transport (ffi-boundary v1, hybrid-actor-memory v1: no `Pointer<T>`/view becomes mail). Canonical map order makes byte equality mean value equality |
+| `ATTO_PID` value | `ATTO_VALUE_ACTOR` | Carries an address only; sends are still checked against protocols, so it confers no authority |
+| Synchronous `send` that returns the reply | `atto_ask` + `atto_turn_reply` + `atto_ask_poll`/`atto_ask_cancel`; bindings add `call()` | ffi-boundary v1's FFI-actor gate: a unary reply goes through one scheduler-owned ticket that is replied, cancelled or failed exactly once. Outcomes: `ATTO_OK`, `ATTO_E_NO_REPLY`, the turn's fault, `ATTO_E_STALE`/`ATTO_E_PROTOCOL` for dead letters |
+| `on_spawn(init)` returning non-zero to reject | `atto_protocol_on_start(kind)`: the init is checked at spawn (a bad init admits nothing), the START turn runs before any mail, and a START fault fails the actor | Runs as a turn (heap access, transactional sends), not an upcall |
+| `on_terminate` | `atto_protocol_on_stop()`: `atto_actor_stop` schedules a STOP turn; queued mail is dead-lettered and the turn's sends commit before retirement | Same: a turn with normal commit/fault semantics |
+
+Evidence: `test_value_codec` (truncation, trailing bytes, unknown tag, bool 2,
+unsorted/duplicate keys, prefix ordering, bad nested UTF-8, an oversized count,
+depth 64 versus 65), `test_asks` and `test_lifecycle` in the C suite. Each
+binding's echo and lifecycle tests also cover these.
+
 ## Turn lifecycle
 
 ```
 host                       core                               binding (guest language)
 atto_send ───────────────► mailbox (checked: receives, payload)
                            atto_next_turn ──────────────────► turn id (actor now busy)
+                           (START first, then STOP/MIGRATE, then mail)
                                                               atto_turn_info / atto_turn_message
                                                               atto_heap_* (copy-only)
                                                               atto_turn_send  → staged
+                                                              atto_turn_reply → settles an ask (once)
                                                               atto_turn_ticket → one-shot wake
                            atto_turn_end(ATTO_OK) ◄────────── commit staged sends
                            atto_turn_end(fault)   ◄────────── discard staged, fail actor,
@@ -75,6 +94,7 @@ These are deliberately out of scope for this candidate and must not be read as s
 1. **Host-runtime memory is not charged** (spec §2 rule 1 is met only for actor heap state).
 2. **No confinement evidence** (spec §2 rule 3): CPU/memory bounds of the guest runtime are the embedding process's problem.
 3. **No free/compaction in the heap**: `atto_heap_alloc` is a bump allocator. Freed space is reclaimed only on retirement.
-4. **`utf8` validation only**: the core does not parse JSON carried inside `utf8`.
+4. **`utf8` validation only**: the core does not parse JSON carried inside `utf8`; use the `value` kind for structured data.
 5. **One mutex per system**: correct, not scalable. Sharding comes later.
 6. **No cross-backend `.attoabi` parity claim**: the descriptor's shape is this repo's proposal for spec §5.3.
+7. **Asks are host-initiated**: actor-to-actor asks are not in this revision. Actors use plain sends and reply-by-sender.

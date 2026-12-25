@@ -21,6 +21,58 @@ public final class Runtime implements AutoCloseable {
     public interface Handler { void handle(Turn t) throws Exception; }
 
     public record Message(long sender, String type, byte[] payload) {}
+    public record Reply(String type, Object value) {}
+
+    /** A one-shot reply ticket, settled exactly once by the core. */
+    public final class Ask {
+        public final long id;
+        private final long actor;
+
+        Ask(long id, long actor) { this.id = id; this.actor = actor; }
+
+        /** null while pending; the reply once settled; throws AttoException on any other outcome. */
+        public Reply poll() {
+            try (Arena a = Arena.ofConfined()) {
+                MemorySegment oc = a.allocate(JAVA_INT), tl = a.allocate(JAVA_INT), pl = a.allocate(JAVA_INT);
+                int st = Native.call(Native.askPoll, sys, id, oc, MemorySegment.NULL, 0, tl, MemorySegment.NULL, 0, pl);
+                if (st == Status.IDLE) return null;
+                if (st == Status.BUFFER) {
+                    int tn = tl.get(JAVA_INT, 0), pn = pl.get(JAVA_INT, 0);
+                    MemorySegment tb = a.allocate(tn + 1), pb = a.allocate(Math.max(pn, 1));
+                    Native.check(Native.call(Native.askPoll, sys, id, oc, tb, tn + 1, tl, pb, pn, pl), "ask_poll");
+                    String type = tb.getString(0);
+                    Protocol p = protocols.get(actor);
+                    String kind = p == null ? "bytes" : p.sends.getOrDefault(type, "bytes");
+                    return new Reply(type, Codec.decode(kind, pb.asSlice(0, pn).toArray(JAVA_BYTE)));
+                }
+                Native.check(st, "ask_poll");
+                Native.check(oc.get(JAVA_INT, 0), "ask");
+                return new Reply(null, null);
+            }
+        }
+
+        public void cancel() { Native.check(Native.call(Native.askCancel, sys, id), "ask_cancel"); }
+    }
+
+    public Ask ask(long to, String type, Object value) {
+        Protocol p = protocols.get(to);
+        byte[] b = Codec.encode(p == null ? null : p.receives.get(type), value);
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment k = a.allocate(JAVA_LONG);
+            Native.check(Native.call(Native.ask, sys, to, a.allocateFrom(type), Native.bytes(a, b), b.length, k), "ask " + type);
+            return new Ask(k.get(JAVA_LONG, 0), to);
+        }
+    }
+
+    /** ask() then run turns on this thread until it settles. */
+    public Reply call(long to, String type, Object value) {
+        Ask k = ask(to, type, value);
+        for (;;) {
+            Reply r = k.poll();
+            if (r != null) return r;
+            if (!runOnce()) throw new AttoException(Status.STATE, "call: idle before the ask settled");
+        }
+    }
     public record Control(long actor, int kind, int detail) {}
     public record Stats(long reserved, long committed, int live) {}
 
@@ -50,10 +102,15 @@ public final class Runtime implements AutoCloseable {
 
     public long spawn(String name, Protocol p, Handler h) { return spawn(name, p, h, 64 << 10, 0); }
 
-    public long spawn(String name, Protocol p, Handler h, long maxHeap, int mailbox) {
+    public long spawn(String name, Protocol p, Handler h, long maxHeap, int mailbox) { return spawn(name, p, h, maxHeap, mailbox, null); }
+
+    /** init is the START payload when the protocol declares onStart. */
+    public long spawn(String name, Protocol p, Handler h, long maxHeap, int mailbox, Object init) {
         try (Arena a = Arena.ofConfined()) {
             MemorySegment out = a.allocate(JAVA_LONG);
-            Native.check(Native.call(Native.actorSpawn, sys, a.allocateFrom(name), a.allocateFrom("java"), p.ptr, maxHeap, mailbox, out), "spawn " + name);
+            byte[] ib = p.startKind == null ? new byte[0] : Codec.encode(p.startKind, init);
+            Native.check(Native.call(Native.actorSpawn, sys, a.allocateFrom(name), a.allocateFrom("java"), p.ptr,
+                Native.bytes(a, ib), ib.length, maxHeap, mailbox, out), "spawn " + name);
             long id = out.get(JAVA_LONG, 0);
             protocols.put(id, p);
             handlers.put(id, h);

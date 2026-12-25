@@ -9,6 +9,7 @@
  *   state schema  -> atto_protocol_state / atto_protocol_field, laid out at heap offsets
  *   capabilities  -> opaque generation-checked ids minted by the runtime, never by guests
  *   effects       -> turn-scoped heap access, transactional sends, wake tickets
+ *   lifecycle     -> START (init) and STOP turns; asks settled exactly once
  *
  * ABI rules (from atto-spec/language/ffi-boundary-v1.md):
  *   - Every integer in this header has an explicit width. No size_t, long, or C int.
@@ -73,6 +74,7 @@ typedef int32_t atto_status;
 #define ATTO_E_STATE         -14   /* actor lifecycle state forbids the operation        */
 #define ATTO_E_GUEST_FAULT   -15   /* reported by a binding when guest code threw        */
 #define ATTO_E_NO_MEMORY     -16
+#define ATTO_E_NO_REPLY      -17   /* an ask's turn ended OK without atto_turn_reply  */
 
 /* Static string, never NULL. */
 ATTO_API const char *atto_status_name(atto_status status);
@@ -88,6 +90,7 @@ typedef struct atto_protocol atto_protocol;  /* builder; copied at spawn       *
 typedef uint64_t atto_actor_id;
 typedef uint64_t atto_turn_id;
 typedef uint64_t atto_ticket_id;
+typedef uint64_t atto_ask_id;
 
 #define ATTO_HOST ((atto_actor_id)0)  /* sender id of host-injected mail; target id of the host outbox */
 
@@ -99,6 +102,8 @@ typedef uint64_t atto_ticket_id;
 /* Turn kinds (atto_turn_info). */
 #define ATTO_TURN_MESSAGE   0
 #define ATTO_TURN_MIGRATE   1   /* hot upgrade: message type "$migrate", payload i64 old schema version */
+#define ATTO_TURN_START     2   /* first turn: type "$start", payload = spawn init (declared kind)      */
+#define ATTO_TURN_STOP      3   /* graceful stop: type "$stop", unit; sends commit, then retirement     */
 
 /* Supervisor CONTROL notices (atto_next_control). Kept apart from application mail. */
 #define ATTO_CONTROL_FAILED        1  /* detail = outcome status of the failing turn     */
@@ -138,6 +143,7 @@ ATTO_API atto_status atto_system_stats(atto_system *sys, uint64_t *reserved_byte
  *   "f64"   8 bytes, little-endian binary64 (NaN canonicalised on delivery)
  *   "utf8"  well-formed UTF-8 (structured data: JSON text inside utf8)
  *   "bytes" opaque
+ *   "value" a structured value in the canonical encoding below
  * Message type names: [A-Za-z_][A-Za-z0-9_.]{0,127}. Names starting with '$'
  * are reserved for the runtime.
  * Field kinds: "bool" (1 byte), "i64", "f64" (8 bytes); offsets 8-byte aligned,
@@ -149,19 +155,53 @@ ATTO_API atto_status atto_protocol_receives(atto_protocol *proto, const char *ty
 ATTO_API atto_status atto_protocol_sends(atto_protocol *proto, const char *type, const char *payload_kind);
 ATTO_API atto_status atto_protocol_state(atto_protocol *proto, uint32_t schema_version);
 ATTO_API atto_status atto_protocol_field(atto_protocol *proto, const char *name, const char *kind, uint32_t offset);
+/* Lifecycle. on_start: the actor's first turn is a START turn whose payload is
+ * the spawn init, checked against init_kind at spawn (a bad init admits nothing).
+ * A START fault fails the actor. on_stop: atto_actor_stop schedules a final STOP
+ * turn; mail still queued is dead-lettered, sends staged in it are committed. */
+ATTO_API atto_status atto_protocol_on_start(atto_protocol *proto, const char *init_kind);
+ATTO_API atto_status atto_protocol_on_stop(atto_protocol *proto);
+
+/* ---------------------------------------------------------------- structured values ("value" kind)
+ *
+ * Canonical, self-describing, copy-only. Every multi-byte integer is little-endian.
+ *   NIL   0x00
+ *   BOOL  0x01 u8 (0|1)
+ *   I64   0x02 i64
+ *   F64   0x03 f64 (NaN canonicalised on delivery)
+ *   STR   0x04 u32 len, UTF-8 bytes
+ *   BYTES 0x05 u32 len, bytes
+ *   LIST  0x06 u32 count, values
+ *   MAP   0x07 u32 count, (u32 key len, UTF-8 key, value)*, keys strictly ascending by bytes
+ *   ACTOR 0x08 u64 actor id (an address for mail; confers nothing the protocol does not)
+ * Equal values have equal encodings. Nesting deeper than ATTO_VALUE_MAX_DEPTH,
+ * trailing bytes, bad UTF-8, unsorted or duplicate keys are ATTO_E_PAYLOAD. */
+#define ATTO_VALUE_NIL   0x00
+#define ATTO_VALUE_BOOL  0x01
+#define ATTO_VALUE_I64   0x02
+#define ATTO_VALUE_F64   0x03
+#define ATTO_VALUE_STR   0x04
+#define ATTO_VALUE_BYTES 0x05
+#define ATTO_VALUE_LIST  0x06
+#define ATTO_VALUE_MAP   0x07
+#define ATTO_VALUE_ACTOR 0x08
+#define ATTO_VALUE_MAX_DEPTH 64
+ATTO_API atto_status atto_value_validate(const uint8_t *buf, uint32_t len);
 
 /* ---------------------------------------------------------------- actors */
 
 /*
  * Admission: max_heap_bytes (<= 4 GiB, Offset32 domain) is reserved against
  * the tenant budget; exceeding it returns ATTO_E_ADMISSION and admits nothing.
+ * init/init_len: the START payload when the protocol declares on_start, else empty.
  * guest_language names the language the actor body is written in.
  * mailbox_capacity 0 means the runtime default (1024).
  */
 ATTO_API atto_status atto_actor_spawn(atto_system *sys, const char *name, const char *guest_language,
-                                      const atto_protocol *proto, uint64_t max_heap_bytes,
-                                      uint32_t mailbox_capacity, atto_actor_id *out);
-/* Graceful stop. If the actor is in a turn, retirement happens when the turn ends. */
+                                      const atto_protocol *proto, const uint8_t *init, uint32_t init_len,
+                                      uint64_t max_heap_bytes, uint32_t mailbox_capacity, atto_actor_id *out);
+/* Graceful stop (idempotent). Runs the STOP turn if declared; if the actor is
+ * in a turn, the STOP turn or retirement follows when that turn ends. */
 ATTO_API atto_status atto_actor_stop(atto_system *sys, atto_actor_id actor);
 /* ATTO_ACTOR_RUNNING / FAILED / STOPPED until the slot is reused, then ATTO_E_STALE. */
 ATTO_API atto_status atto_actor_state(atto_system *sys, atto_actor_id actor, int32_t *out_state);
@@ -188,6 +228,22 @@ ATTO_API atto_status atto_send(atto_system *sys, atto_actor_id to, const char *t
                                const uint8_t *payload, uint32_t len);
 
 /*
+ * Asks: host -> actor request with a one-shot reply ticket, settled exactly once:
+ * the actor's atto_turn_reply (outcome ATTO_OK), ATTO_E_NO_REPLY if its turn
+ * ended OK without replying, the turn's fault status, or ATTO_E_STALE /
+ * ATTO_E_PROTOCOL if the message was dead-lettered. atto_ask_poll returns
+ * ATTO_IDLE while pending; ATTO_OK once settled (then consumed, *outcome set,
+ * reply copied when outcome is ATTO_OK). Buffer protocol as atto_host_recv.
+ * A cancelled ask settles silently; polling it is ATTO_E_TICKET.
+ */
+ATTO_API atto_status atto_ask(atto_system *sys, atto_actor_id to, const char *type,
+                              const uint8_t *payload, uint32_t len, atto_ask_id *out);
+ATTO_API atto_status atto_ask_poll(atto_system *sys, atto_ask_id ask, int32_t *outcome,
+                                   char *type_buf, uint32_t type_cap, uint32_t *type_len,
+                                   uint8_t *payload_buf, uint32_t payload_cap, uint32_t *payload_len);
+ATTO_API atto_status atto_ask_cancel(atto_system *sys, atto_ask_id ask);
+
+/*
  * Turns. atto_next_turn claims the next runnable actor and returns ATTO_IDLE
  * when there is none. Type strings are written NUL-terminated (cap must
  * include the NUL); lengths exclude it. On ATTO_E_BUFFER nothing is consumed
@@ -204,6 +260,11 @@ ATTO_API atto_status atto_turn_message(atto_system *sys, atto_turn_id turn,
  * sender's sends and the target's receives (to == ATTO_HOST: sends only). */
 ATTO_API atto_status atto_turn_send(atto_system *sys, atto_turn_id turn, atto_actor_id to,
                                     const char *type, const uint8_t *payload, uint32_t len);
+/* Reply to the current message. For an ask: stages the one reply (a second
+ * call is ATTO_E_STATE), delivered to the asker only if the turn ends ATTO_OK.
+ * Otherwise: identical to atto_turn_send to the message's sender. */
+ATTO_API atto_status atto_turn_reply(atto_system *sys, atto_turn_id turn, const char *type,
+                                     const uint8_t *payload, uint32_t len);
 /* outcome ATTO_OK commits staged sends. Any other outcome on a MESSAGE turn
  * fails the actor: staged sends are discarded, the heap is scrubbed and its
  * budget refunded exactly once, and a CONTROL_FAILED notice is queued. */

@@ -17,6 +17,7 @@ public final class Codec {
             case "f64" -> le(8).putDouble(((Number) v).doubleValue()).array();
             case "utf8" -> ((String) v).getBytes(StandardCharsets.UTF_8);
             case "bytes" -> (byte[]) v;
+            case "value" -> Values.encode(v);
             default -> throw new AttoException(Status.INVALID_ARG, "kind " + kind);
         };
     }
@@ -28,6 +29,7 @@ public final class Codec {
             case "i64" -> i64(b);
             case "f64" -> f64(b);
             case "utf8" -> new String(b, StandardCharsets.UTF_8);
+            case "value" -> Values.decode(b);
             default -> b;
         };
     }

@@ -11,7 +11,9 @@
 
 -compile({no_auto_import, [spawn/4]}).
 
--export([new/0, new/2, close/1, protocol/1, spawn/4, spawn/5, upgrade/4,
+-export([new/0, new/2, close/1, protocol/1, spawn/4, spawn/5, spawn/6, upgrade/4,
+         ask/4, ask_poll/2, ask_cancel/2, call/4, encode_value/1, decode_value/1,
+         is_start/1, is_stop/1,
          send/4, send_raw/4, stop/2, state/2, run_once/1, run/1, recv/1, controls/1,
          stats/1, abi_json/2, encode/2, decode/2,
          value/1, is_migration/1, reply/3, get_i64/2, set_i64/3,
@@ -27,7 +29,7 @@ status(0) -> ok; status(1) -> idle; status(-1) -> invalid_arg; status(-2) -> abi
 status(-3) -> no_such_actor; status(-4) -> stale; status(-5) -> not_in_turn; status(-6) -> protocol;
 status(-7) -> payload; status(-8) -> budget; status(-9) -> admission; status(-10) -> bounds;
 status(-11) -> mailbox_full; status(-12) -> buffer; status(-13) -> ticket; status(-14) -> state;
-status(-15) -> guest_fault; status(-16) -> no_memory; status(S) -> S.
+status(-15) -> guest_fault; status(-16) -> no_memory; status(-17) -> no_reply; status(S) -> S.
 
 check(ok, _) -> ok;
 check({ok, V}, _) -> V;
@@ -43,14 +45,58 @@ encode(<<"bool">>, false) -> <<0>>;
 encode(<<"i64">>, V) -> <<V:64/little-signed-integer>>;
 encode(<<"f64">>, V) -> <<(float(V)):64/little-float>>;
 encode(<<"utf8">>, V) -> unicode:characters_to_binary(V);
-encode(<<"bytes">>, V) -> iolist_to_binary(V).
+encode(<<"bytes">>, V) -> iolist_to_binary(V);
+encode(<<"value">>, V) -> encode_value(V).
 
 decode(<<"unit">>, _) -> undefined;
 decode(<<"bool">>, <<B>>) -> B =:= 1;
 decode(<<"i64">>, <<V:64/little-signed-integer>>) -> V;
 decode(<<"f64">>, <<V:64/little-float>>) -> V;
 decode(<<"utf8">>, B) -> unicode:characters_to_list(B);
+decode(<<"value">>, B) -> decode_value(B);
 decode(_, B) -> B.
+
+%% ---- structured values ("value" kind; canonical encoding in actor.h) --------------
+%% Erlang mapping: null, true/false, integer (i64), float (f64), binary (UTF-8 str),
+%% {bytes, Binary}, list, map with binary/atom keys (decoded with binary keys),
+%% {actor, Id}. Charlists are lists of integers; pass binaries for strings.
+
+encode_value(V) -> iolist_to_binary(ev(V)).
+
+ev(null) -> <<0>>;
+ev(true) -> <<1, 1>>;
+ev(false) -> <<1, 0>>;
+ev(I) when is_integer(I), I >= -(1 bsl 63), I < (1 bsl 63) -> <<2, I:64/little-signed>>;
+ev(F) when is_float(F) -> <<3, F:64/little-float>>;
+ev(B) when is_binary(B) -> [<<4, (byte_size(B)):32/little>>, B];
+ev({bytes, B}) -> [<<5, (byte_size(B)):32/little>>, B];
+ev({actor, Id}) -> <<8, Id:64/little-unsigned>>;
+ev(L) when is_list(L) -> [<<6, (length(L)):32/little>> | [ev(X) || X <- L]];
+ev(M) when is_map(M) ->
+    Key = fun(K) when is_atom(K) -> atom_to_binary(K, utf8); (K) when is_binary(K) -> K end,
+    Pairs = lists:sort([{Key(K), X} || {K, X} <- maps:to_list(M)]),   % binaries sort bytewise
+    [<<7, (length(Pairs)):32/little>> | [[<<(byte_size(K)):32/little>>, K, ev(X)] || {K, X} <- Pairs]];
+ev(Other) -> erlang:error({atto, cannot_encode, Other}).
+
+%% Validates with the core, then decodes.
+decode_value(B) ->
+    check(atto_actors_nif:value_validate(B), value),
+    {V, <<>>} = dv(B),
+    V.
+
+dv(<<0, R/binary>>) -> {null, R};
+dv(<<1, B, R/binary>>) -> {B =:= 1, R};
+dv(<<2, I:64/little-signed, R/binary>>) -> {I, R};
+dv(<<3, F:64/little-float, R/binary>>) -> {F, R};
+dv(<<8, Id:64/little-unsigned, R/binary>>) -> {{actor, Id}, R};
+dv(<<4, N:32/little, S:N/binary, R/binary>>) -> {S, R};
+dv(<<5, N:32/little, S:N/binary, R/binary>>) -> {{bytes, S}, R};
+dv(<<6, N:32/little, R/binary>>) -> dv_list(N, R, []);
+dv(<<7, N:32/little, R/binary>>) -> dv_map(N, R, #{}).
+dv_list(0, R, Acc) -> {lists:reverse(Acc), R};
+dv_list(N, R, Acc) -> {V, R1} = dv(R), dv_list(N - 1, R1, [V | Acc]).
+dv_map(0, R, Acc) -> {Acc, R};
+dv_map(N, <<KL:32/little, K:KL/binary, R/binary>>, Acc) -> {V, R1} = dv(R), dv_map(N - 1, R1, Acc#{K => V}).
 
 %% ---- protocol --------------------------------------------------------------------
 
@@ -66,7 +112,17 @@ protocol(Spec) ->
     check(atto_actors_nif:protocol_state(P, maps:get(state, Spec, 1)), state),
     Fields = maps:from_list([{Bin(N), {Bin(K), O}} || {N, {K, O}} <- maps:to_list(maps:get(fields, Spec, #{}))]),
     [check(atto_actors_nif:protocol_field(P, N, K, O), {field, N}) || {N, {K, O}} <- lists:sort(maps:to_list(Fields))],
-    #{ptr => P, receives => Rec, sends => Snd, fields => maps:map(fun(_, {_, O}) -> O end, Fields)}.
+    %% on_start => Kind: first turn is START with the spawn init; on_stop => true: stop/2 runs a STOP turn.
+    Start = case maps:find(on_start, Spec) of
+                {ok, SK} -> check(atto_actors_nif:protocol_on_start(P, Bin(SK)), on_start), Bin(SK);
+                error -> undefined
+            end,
+    case maps:get(on_stop, Spec, false) of
+        true -> check(atto_actors_nif:protocol_on_stop(P), on_stop);
+        false -> ok
+    end,
+    #{ptr => P, receives => Rec, sends => Snd, start => Start,
+      fields => maps:map(fun(_, {_, O}) -> O end, Fields)}.
 
 %% ---- runtime ---------------------------------------------------------------------
 
@@ -78,8 +134,11 @@ new(Substrate, TenantBudget) ->
 close(#{sys := S}) -> atto_actors_nif:system_destroy(S).
 
 spawn(Rt, Name, Proto, Handler) -> spawn(Rt, Name, Proto, Handler, 64 bsl 10).
-spawn(Rt = #{sys := S, actors := A}, Name, Proto = #{ptr := P}, Handler, MaxHeap) ->
-    Id = check(atto_actors_nif:actor_spawn(S, Name, P, MaxHeap, 0), {spawn, Name}),
+spawn(Rt, Name, Proto, Handler, MaxHeap) -> spawn(Rt, Name, Proto, Handler, MaxHeap, undefined).
+%% Init is the START payload when the protocol declares on_start.
+spawn(Rt = #{sys := S, actors := A}, Name, Proto = #{ptr := P}, Handler, MaxHeap, Init) ->
+    InitBin = case maps:get(start, Proto, undefined) of undefined -> <<>>; K -> encode(K, Init) end,
+    Id = check(atto_actors_nif:actor_spawn(S, Name, P, InitBin, MaxHeap, 0), {spawn, Name}),
     {Id, Rt#{actors := A#{Id => {Handler, Proto}}}}.
 
 %% Hot upgrade: Handler gets the MIGRATE turn first; on failure the core restores
@@ -96,6 +155,42 @@ send(#{sys := S, actors := A}, To, Type, Value) ->
     check(atto_actors_nif:send(S, To, Type, encode(Kind, Value)), {send, Type});
 %% In-turn send (Turn map as first argument).
 send(T = #{t := _}, To, Type, Value) -> turn_send(T, To, Type, Value).
+
+%% Request with a one-shot reply ticket. ask_poll/2: pending | {ok, Type, Value};
+%% a non-OK outcome raises {atto, Outcome, ask}.
+ask(#{sys := S, actors := A}, To, Type, Value) ->
+    Kind = case maps:find(To, A) of
+               {ok, {_, #{receives := R}}} -> maps:get(iolist_to_binary(Type), R, undefined);
+               error -> undefined
+           end,
+    #{sys => S, id => check(atto_actors_nif:ask(S, To, Type, encode(Kind, Value)), {ask, Type}), actor => To}.
+
+ask_poll(#{actors := A}, #{sys := S, id := Id, actor := To}) ->
+    case atto_actors_nif:ask_poll(S, Id) of
+        pending -> pending;
+        {ok, 0, Type, Payload} ->
+            Kind = case maps:find(To, A) of
+                       {ok, {_, #{sends := Snd}}} -> maps:get(Type, Snd, <<"bytes">>);
+                       error -> <<"bytes">>
+                   end,
+            {ok, Type, decode(Kind, Payload)};
+        {ok, Outcome, _, _} -> erlang:error({atto, status(Outcome), ask});
+        E -> check(E, ask_poll)
+    end.
+
+ask_cancel(#{sys := S, id := Id}) -> check(atto_actors_nif:ask_cancel(S, Id), ask_cancel).
+
+%% ask/4 then run turns in this process until it settles: {{Type, Value}, Rt}.
+call(Rt, To, Type, Value) -> call_loop(Rt, ask(Rt, To, Type, Value)).
+call_loop(Rt, Ask) ->
+    case ask_poll(Rt, Ask) of
+        {ok, T, V} -> {{T, V}, Rt};
+        pending ->
+            case run_once(Rt) of
+                {true, Rt1} -> call_loop(Rt1, Ask);
+                {false, _} -> erlang:error({atto, state, call_idle})
+            end
+    end.
 
 send_raw(#{sys := S}, To, Type, Bytes) -> check(atto_actors_nif:send(S, To, Type, Bytes), {send, Type}).
 stop(#{sys := S}, Id) -> check(atto_actors_nif:actor_stop(S, Id), stop).
@@ -158,16 +253,21 @@ abi_json(#{sys := S}, Id) -> check(atto_actors_nif:actor_abi_json(S, Id), abi_js
 %% ---- turn ------------------------------------------------------------------------
 
 is_migration(#{kind := K}) -> K =:= 1.
+is_start(#{kind := K}) -> K =:= 2.
+is_stop(#{kind := K}) -> K =:= 3.
 
-value(T = #{type := Type, payload := P, protocol := #{receives := R}}) ->
-    Kind = case is_migration(T) of true -> <<"i64">>; false -> maps:get(Type, R) end,
+value(#{kind := K, type := Type, payload := P, protocol := Proto = #{receives := R}}) ->
+    Kind = case K of 1 -> <<"i64">>; 2 -> maps:get(start, Proto); 3 -> <<"unit">>; _ -> maps:get(Type, R) end,
     decode(Kind, P).
 
 turn_send(#{sys := S, t := T, protocol := #{sends := Snd}}, To, Type, Value) ->
     Kind = maps:get(iolist_to_binary(Type), Snd, undefined),
     check(atto_actors_nif:turn_send(S, T, To, Type, encode(Kind, Value)), {turn_send, Type}).
 
-reply(T = #{sender := Sender}, Type, Value) -> turn_send(T, Sender, Type, Value).
+%% Answers an ask (at most once), or sends back to the sender for ordinary mail.
+reply(#{sys := S, t := T, protocol := #{sends := Snd}}, Type, Value) ->
+    Kind = maps:get(iolist_to_binary(Type), Snd, undefined),
+    check(atto_actors_nif:turn_reply(S, T, Type, encode(Kind, Value)), {turn_reply, Type}).
 
 off(#{protocol := #{fields := F}}, Field) -> maps:get(iolist_to_binary(Field), F).
 get_i64(T = #{sys := S, t := Tid}, F) -> check(atto_actors_nif:heap_get(S, Tid, off(T, F), 0), heap_get_i64).

@@ -5,7 +5,7 @@ declare(strict_types=1);
 
 require __DIR__ . '/../src/AttoActors.php';
 
-use Atto\Actors\{AttoException, Codec, Protocol, Runtime, Status, Turn};
+use Atto\Actors\{ActorRef, AttoException, Bytes, Codec, Protocol, Runtime, Status, Turn, Values};
 
 $passed = 0; $failed = 0;
 function check(bool $ok, string $what): void { global $passed, $failed; if ($ok) { $passed++; } else { $failed++; fwrite(STDERR, "FAIL $what\n"); } }
@@ -102,6 +102,34 @@ $rt->close();
 $rt = new Runtime();
 $j = $rt->abiJson($rt->spawn('counter', counterProto(), $counter));
 check(str_contains($j, '"substrate":"zend"') && str_contains($j, '"guest_language":"php"'), 'attoabi');
+$rt->close();
+
+// ---- merged from PR #1: echo over request/reply with structured values, lifecycle ----
+$rt = new Runtime();
+$e = $rt->spawn('echo', (new Protocol())->receives('Echo', 'value')->receives('Ignore', 'unit')->sends('Echoed', 'value'),
+    function (Turn $t): void { if ($t->type === 'Echo') { $t->reply('Echoed', ['echoed' => $t->value()]); } });
+$msg = ['z' => [1, 2.5, 'three', null, true], 'a' => new ActorRef($e), 'nested' => ['k' => new \stdClass()]];
+$r = $rt->call($e, 'Echo', $msg);
+check($r['type'] === 'Echoed' && Values::encode($r['value']) === Values::encode(['echoed' => $msg]), 'echo round trip');
+check($r['value']['echoed']['a'] instanceof ActorRef && $r['value']['echoed']['a']->id === $e, 'actor ref survives');
+check(Values::encode(['b' => 1, 'a' => 2]) === Values::encode(['a' => 2, 'b' => 1]), 'canonical');
+expect(Status::NO_REPLY, fn() => $rt->call($e, 'Ignore'), 'no reply');
+expect(Status::PAYLOAD, fn() => $rt->sendRaw($e, 'Echo', "\x07\x02\x00\x00\x00"), 'truncated map');
+$rt->close();
+
+$rt = new Runtime();
+$p = (new Protocol())->receives('Get', 'unit')->sends('Value', 'i64')->sends('Bye', 'i64')->field('n', 'i64', 0)->onStart('i64')->onStop();
+$a = $rt->spawn('life', $p, function (Turn $t): void {
+    if ($t->isStart()) { $t->setI64('n', $t->value()); }
+    elseif ($t->isStop()) { $t->send(Status::HOST, 'Bye', $t->getI64('n')); }
+    else { $t->reply('Value', $t->getI64('n')); }
+}, 4096, 0, 7);
+check($rt->call($a, 'Get') === ['type' => 'Value', 'value' => 7], 'start init');
+$rt->stop($a);
+$rt->run();
+$m = $rt->recv();
+check($m['sender'] === $a && $m['type'] === 'Bye' && Codec::decode('i64', $m['payload']) === 7, 'stop farewell');
+check($rt->state($a) === Status::STOPPED, 'stopped');
 $rt->close();
 
 echo "php: $passed passed, $failed failed\n";

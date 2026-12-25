@@ -40,7 +40,14 @@ internal static unsafe partial class Native
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)] internal static partial int atto_protocol_sends(IntPtr p, string type, string kind);
     [LibraryImport(Lib)] internal static partial int atto_protocol_state(IntPtr p, uint version);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)] internal static partial int atto_protocol_field(IntPtr p, string name, string kind, uint offset);
-    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)] internal static partial int atto_actor_spawn(IntPtr sys, string name, string lang, IntPtr p, ulong maxHeap, uint mailbox, out ulong id);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)] internal static partial int atto_actor_spawn(IntPtr sys, string name, string lang, IntPtr p, byte* init, uint initLen, ulong maxHeap, uint mailbox, out ulong id);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)] internal static partial int atto_protocol_on_start(IntPtr p, string kind);
+    [LibraryImport(Lib)] internal static partial int atto_protocol_on_stop(IntPtr p);
+    [LibraryImport(Lib)] internal static partial int atto_value_validate(byte* buf, uint len);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)] internal static partial int atto_ask(IntPtr sys, ulong to, string type, byte* payload, uint len, out ulong ask);
+    [LibraryImport(Lib)] internal static partial int atto_ask_poll(IntPtr sys, ulong ask, out int outcome, byte* tb, uint tcap, out uint tlen, byte* pb, uint pcap, out uint plen);
+    [LibraryImport(Lib)] internal static partial int atto_ask_cancel(IntPtr sys, ulong ask);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)] internal static partial int atto_turn_reply(IntPtr sys, ulong turn, string type, byte* payload, uint len);
     [LibraryImport(Lib)] internal static partial int atto_actor_stop(IntPtr sys, ulong actor);
     [LibraryImport(Lib)] internal static partial int atto_actor_state(IntPtr sys, ulong actor, out int state);
     [LibraryImport(Lib)] internal static partial int atto_actor_upgrade(IntPtr sys, ulong actor, IntPtr p);
