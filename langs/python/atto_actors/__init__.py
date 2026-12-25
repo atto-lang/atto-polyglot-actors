@@ -19,12 +19,12 @@ STATUS = {
     -3: "ATTO_E_NO_SUCH_ACTOR", -4: "ATTO_E_STALE", -5: "ATTO_E_NOT_IN_TURN",
     -6: "ATTO_E_PROTOCOL", -7: "ATTO_E_PAYLOAD", -8: "ATTO_E_BUDGET", -9: "ATTO_E_ADMISSION",
     -10: "ATTO_E_BOUNDS", -11: "ATTO_E_MAILBOX_FULL", -12: "ATTO_E_BUFFER", -13: "ATTO_E_TICKET",
-    -14: "ATTO_E_STATE", -15: "ATTO_E_GUEST_FAULT", -16: "ATTO_E_NO_MEMORY",
+    -14: "ATTO_E_STATE", -15: "ATTO_E_GUEST_FAULT", -16: "ATTO_E_NO_MEMORY", -17: "ATTO_E_NO_REPLY",
 }
 globals().update({name: code for code, name in STATUS.items()})
 
 RUNNING, FAILED, STOPPED = 1, 2, 3
-TURN_MESSAGE, TURN_MIGRATE = 0, 1
+TURN_MESSAGE, TURN_MIGRATE, TURN_START, TURN_STOP = 0, 1, 2, 3
 CONTROL_FAILED, CONTROL_STOPPED, CONTROL_DEAD_LETTER, CONTROL_UPGRADED, CONTROL_ROLLED_BACK = 1, 2, 3, 4, 5
 HOST = 0
 
@@ -67,7 +67,14 @@ _protocol_receives = _fn("atto_protocol_receives", i32, _proto, _cs, _cs)
 _protocol_sends = _fn("atto_protocol_sends", i32, _proto, _cs, _cs)
 _protocol_state = _fn("atto_protocol_state", i32, _proto, u32)
 _protocol_field = _fn("atto_protocol_field", i32, _proto, _cs, _cs, u32)
-_actor_spawn = _fn("atto_actor_spawn", i32, _sys, _cs, _cs, _proto, u64, u32, C.POINTER(u64))
+_protocol_on_start = _fn("atto_protocol_on_start", i32, _proto, _cs)
+_protocol_on_stop = _fn("atto_protocol_on_stop", i32, _proto)
+_value_validate = _fn("atto_value_validate", i32, u8p, u32)
+_actor_spawn = _fn("atto_actor_spawn", i32, _sys, _cs, _cs, _proto, u8p, u32, u64, u32, C.POINTER(u64))
+_ask = _fn("atto_ask", i32, _sys, u64, _cs, u8p, u32, C.POINTER(u64))
+_ask_poll = _fn("atto_ask_poll", i32, _sys, u64, C.POINTER(i32), C.c_char_p, u32, C.POINTER(u32), u8p, u32, C.POINTER(u32))
+_ask_cancel = _fn("atto_ask_cancel", i32, _sys, u64)
+_turn_reply = _fn("atto_turn_reply", i32, _sys, u64, _cs, u8p, u32)
 _actor_stop = _fn("atto_actor_stop", i32, _sys, u64)
 _actor_state = _fn("atto_actor_state", i32, _sys, u64, C.POINTER(i32))
 _actor_upgrade = _fn("atto_actor_upgrade", i32, _sys, u64, _proto)
@@ -132,8 +139,96 @@ def enc_utf8(s):
     return s.encode("utf-8")
 
 
+# ---- structured values ("value" kind; canonical encoding in actor.h) -----------
+
+class ActorRef(int):
+    """An actor id carried inside a structured value. An address, not authority."""
+
+    def __repr__(self):
+        return "ActorRef(%d)" % int(self)
+
+
+def enc_value(v):
+    out = bytearray()
+
+    def w(x):
+        if x is None:
+            out.append(0x00)
+        elif isinstance(x, bool):
+            out.extend(b"\x01" + (b"\x01" if x else b"\x00"))
+        elif isinstance(x, ActorRef):
+            out.extend(b"\x08" + struct.pack("<Q", int(x)))
+        elif isinstance(x, int):
+            out.extend(b"\x02" + struct.pack("<q", x))  # struct raises on out-of-range ints
+        elif isinstance(x, float):
+            out.extend(b"\x03" + struct.pack("<d", x))
+        elif isinstance(x, str):
+            b = x.encode("utf-8")
+            out.extend(b"\x04" + struct.pack("<I", len(b)) + b)
+        elif isinstance(x, (bytes, bytearray, memoryview)):
+            b = bytes(x)
+            out.extend(b"\x05" + struct.pack("<I", len(b)) + b)
+        elif isinstance(x, (list, tuple)):
+            out.extend(b"\x06" + struct.pack("<I", len(x)))
+            for item in x:
+                w(item)
+        elif isinstance(x, dict):
+            items = sorted(((k.encode("utf-8"), val) for k, val in x.items()), key=lambda kv: kv[0])
+            out.extend(b"\x07" + struct.pack("<I", len(items)))
+            for kb, val in items:
+                out.extend(struct.pack("<I", len(kb)) + kb)
+                w(val)
+        else:
+            raise TypeError("cannot encode %r as an atto value" % (type(x),))
+
+    w(v)
+    return bytes(out)
+
+
+def dec_value(b):
+    b = bytes(b)
+    buf, n = _buf(b)
+    _check(_value_validate(buf, n), "value")   # the core is the validator
+    pos = 0
+
+    def r():
+        nonlocal pos
+        tag = b[pos]
+        pos += 1
+        if tag == 0x00:
+            return None
+        if tag == 0x01:
+            pos += 1
+            return b[pos - 1] == 1
+        if tag in (0x02, 0x03, 0x08):
+            raw = b[pos:pos + 8]
+            pos += 8
+            return {0x02: lambda: struct.unpack("<q", raw)[0], 0x03: lambda: struct.unpack("<d", raw)[0],
+                    0x08: lambda: ActorRef(struct.unpack("<Q", raw)[0])}[tag]()
+        (ln,) = struct.unpack("<I", b[pos:pos + 4])
+        pos += 4
+        if tag in (0x04, 0x05):
+            raw = b[pos:pos + ln]
+            pos += ln
+            return raw.decode("utf-8") if tag == 0x04 else raw
+        if tag == 0x06:
+            return [r() for _ in range(ln)]
+        out = {}
+        for _ in range(ln):
+            (kl,) = struct.unpack("<I", b[pos:pos + 4])
+            pos += 4
+            k = b[pos:pos + kl].decode("utf-8")
+            pos += kl
+            out[k] = r()
+        return out
+
+    return r()
+
+
 ENCODERS = {"unit": lambda v=None: b"", "bool": enc_bool, "i64": enc_i64, "f64": enc_f64,
-            "utf8": enc_utf8, "bytes": bytes}
+            "utf8": enc_utf8, "bytes": bytes, "value": enc_value}
+DECODERS = {"unit": lambda b: None, "bool": lambda b: b == b"\x01", "i64": dec_i64, "f64": dec_f64,
+            "utf8": lambda b: bytes(b).decode("utf-8"), "bytes": bytes, "value": dec_value}
 
 
 def _encode(kind, value):
@@ -151,7 +246,7 @@ def _encode(kind, value):
 class Protocol:
     """Language-neutral actor protocol + state schema. Copied by the runtime at spawn."""
 
-    def __init__(self, receives=None, sends=None, state_version=1, fields=None):
+    def __init__(self, receives=None, sends=None, state_version=1, fields=None, on_start=None, on_stop=False):
         p = _proto()
         _check(_protocol_create(C.byref(p)), "atto_protocol_create")
         self._p = p
@@ -163,6 +258,22 @@ class Protocol:
         self.state(state_version)
         for name, (kind, off) in (fields or {}).items():
             self.field(name, kind, off)
+        self.start_kind = None
+        if on_start:
+            self.on_start(on_start)
+        if on_stop:
+            self.on_stop()
+
+    def on_start(self, init_kind):
+        """First turn is a START turn carrying the spawn init (checked against init_kind)."""
+        _check(_protocol_on_start(self._p, init_kind.encode()), "on_start")
+        self.start_kind = init_kind
+        return self
+
+    def on_stop(self):
+        """stop() runs a final STOP turn whose sends are committed."""
+        _check(_protocol_on_stop(self._p), "on_stop")
+        return self
 
     def receives(self, type_, kind):
         _check(_protocol_receives(self._p, type_.encode(), kind.encode()), "receives " + type_)
@@ -213,18 +324,28 @@ class Turn:
         return self.kind == TURN_MIGRATE
 
     @property
+    def is_start(self):
+        return self.kind == TURN_START
+
+    @property
+    def is_stop(self):
+        return self.kind == TURN_STOP
+
+    @property
     def value(self):
-        """Payload decoded per the declared receive kind."""
-        kind = "i64" if self.is_migration else self.proto.receives_kinds[self.type]
-        return {"unit": lambda b: None, "bool": lambda b: b == b"\x01", "i64": dec_i64, "f64": dec_f64,
-                "utf8": lambda b: b.decode("utf-8"), "bytes": bytes}[kind](self.payload)
+        """Payload decoded per the declared kind (receives, START init, MIGRATE version)."""
+        kind = {TURN_MIGRATE: "i64", TURN_START: self.proto.start_kind, TURN_STOP: "unit"}.get(
+            self.kind) or self.proto.receives_kinds[self.type]
+        return DECODERS[kind](self.payload)
 
     def send(self, to, type_, value=None):
         b, n = _buf(_encode(self.proto.sends_kinds.get(type_), value))
         _check(_turn_send(self._s, self._t, to, type_.encode(), b, n), "turn_send " + type_)
 
     def reply(self, type_, value=None):
-        self.send(self.sender, type_, value)
+        """Answer an ask (at most once), or send back to the sender for ordinary mail."""
+        b, n = _buf(_encode(self.proto.sends_kinds.get(type_), value))
+        _check(_turn_reply(self._s, self._t, type_.encode(), b, n), "turn_reply " + type_)
 
     # Heap: copy-only, turn-scoped. Field names resolve via the protocol's schema.
     def _off(self, where):
@@ -289,6 +410,34 @@ class Ticket:
 
 # ---- runtime ------------------------------------------------------------------
 
+class Ask:
+    def __init__(self, rt, ask_id, actor):
+        self._rt, self.id, self._actor = rt, ask_id, actor
+
+    def poll(self):
+        """None while pending; (type, value) once replied; raises AttoError on any other outcome."""
+        s = self._rt._s
+        outcome, tl, pl = i32(), u32(), u32()
+        st = _ask_poll(s, self.id, C.byref(outcome), None, 0, C.byref(tl), None, 0, C.byref(pl))
+        if st == IDLE:
+            return None
+        if st == ATTO_E_BUFFER:
+            tb = C.create_string_buffer(tl.value + 1)
+            pb = (C.c_uint8 * max(pl.value, 1))()
+            st = _ask_poll(s, self.id, C.byref(outcome), tb, tl.value + 1, C.byref(tl), pb, pl.value, C.byref(pl))
+            _check(st, "ask_poll")
+            type_ = tb.value.decode()
+            proto = self._rt._protocols.get(self._actor)
+            kind = proto.sends_kinds.get(type_, "bytes") if proto else "bytes"
+            return type_, DECODERS[kind](bytes(pb[:pl.value]))
+        _check(st, "ask_poll")
+        _check(outcome.value, "ask")
+        return None, None
+
+    def cancel(self):
+        _check(_ask_cancel(self._rt._s, self.id), "ask_cancel")
+
+
 class Runtime:
     def __init__(self, substrate="cpython", tenant_budget=64 << 20):
         s = _sys()
@@ -311,10 +460,12 @@ class Runtime:
     def __del__(self):
         self.close()
 
-    def spawn(self, name, protocol, handler, max_heap=64 << 10, mailbox=0):
-        """handler(turn) runs once per turn, in Python, on the thread calling run()."""
+    def spawn(self, name, protocol, handler, max_heap=64 << 10, mailbox=0, init=None):
+        """handler(turn) runs once per turn, in Python, on the thread calling run().
+        init is the START payload when the protocol declares on_start."""
         out = u64()
-        _check(_actor_spawn(self._s, name.encode(), b"python", protocol._p, max_heap, mailbox, C.byref(out)),
+        b, n = _buf(_encode(protocol.start_kind, init) if protocol.start_kind else b"")
+        _check(_actor_spawn(self._s, name.encode(), b"python", protocol._p, b, n, max_heap, mailbox, C.byref(out)),
                "spawn " + name)
         self._handlers[out.value], self._protocols[out.value] = handler, protocol
         return out.value
@@ -329,6 +480,25 @@ class Runtime:
         proto = self._protocols.get(to)
         b, n = _buf(_encode(proto.receives_kinds.get(type_) if proto else None, value))
         _check(_send(self._s, to, type_.encode(), b, n), "send " + type_)
+
+    def ask(self, to, type_, value=None):
+        """Request with a one-shot reply ticket. Returns an Ask; see call() for the blocking form."""
+        proto = self._protocols.get(to)
+        b, n = _buf(_encode(proto.receives_kinds.get(type_) if proto else None, value))
+        k = u64()
+        _check(_ask(self._s, to, type_.encode(), b, n, C.byref(k)), "ask " + type_)
+        return Ask(self, k.value, to)
+
+    def call(self, to, type_, value=None):
+        """ask() then run turns on this thread until it settles. Returns (type, decoded value);
+        raises AttoError with the outcome (e.g. ATTO_E_NO_REPLY, ATTO_E_GUEST_FAULT) otherwise."""
+        a = self.ask(to, type_, value)
+        while True:
+            r = a.poll()
+            if r is not None:
+                return r
+            if not self.run_once():
+                raise AttoError(ATTO_E_STATE, "call: idle before the ask settled")
 
     def send_raw(self, to, type_, data):
         b, n = _buf(data)
@@ -404,5 +574,6 @@ class Runtime:
         return b.value.decode()
 
 
-__all__ = ["Runtime", "Protocol", "Turn", "Ticket", "AttoError", "HOST", "abi_version",
+__all__ = ["Runtime", "Protocol", "Turn", "Ticket", "Ask", "ActorRef", "AttoError", "HOST", "abi_version",
+           "enc_value", "dec_value",
            "enc_i64", "dec_i64", "enc_f64", "dec_f64", "enc_bool", "enc_utf8"]

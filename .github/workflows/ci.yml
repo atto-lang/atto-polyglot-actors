@@ -10,14 +10,11 @@ permissions:
 
 jobs:
   core:
-    name: core (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    name: core (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: C/C++ conformance (-Werror)
         run: make test
       - name: ASan + UBSan
@@ -27,16 +24,29 @@ jobs:
       - name: CMake build
         run: cmake -S . -B build-cmake && cmake --build build-cmake && ctest --test-dir build-cmake --output-on-failure
 
+  # Hosted macOS runners are capacity-limited and have gone unassigned; they get
+  # their own job so a queued Mac never blocks the language matrix.
+  core-macos:
+    name: core (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: make test
+      - run: make test-asan
+      - run: cmake -S . -B build-cmake && cmake --build build-cmake && ctest --test-dir build-cmake --output-on-failure
+
   lang:
     name: ${{ matrix.lang }}
     needs: core
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         lang: [python, nodejs, ruby, java, rust, dotnet, php, erlang, go]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - if: matrix.lang == 'python'
         uses: actions/setup-python@v5
         with: { python-version: '3.12' }

@@ -12,6 +12,7 @@ public final class Protocol implements AutoCloseable {
     final MemorySegment ptr;
     final Map<String, String> receives = new LinkedHashMap<>(), sends = new LinkedHashMap<>();
     final Map<String, Integer> offsets = new LinkedHashMap<>();
+    String startKind;
     private boolean closed;
 
     public Protocol() {
@@ -48,6 +49,21 @@ public final class Protocol implements AutoCloseable {
             Native.check(Native.call(Native.protocolField, ptr, a.allocateFrom(name), a.allocateFrom(kind), offset), "field " + name);
         }
         offsets.put(name, offset);
+        return this;
+    }
+
+    /** First turn is a START turn carrying the spawn init (checked against kind). */
+    public Protocol onStart(String kind) {
+        try (Arena a = Arena.ofConfined()) {
+            Native.check(Native.call(Native.protocolOnStart, ptr, a.allocateFrom(kind)), "on_start");
+        }
+        startKind = kind;
+        return this;
+    }
+
+    /** stop() runs a final STOP turn whose sends are committed. */
+    public Protocol onStop() {
+        Native.check(Native.call(Native.protocolOnStop, ptr), "on_stop");
         return this;
     }
 

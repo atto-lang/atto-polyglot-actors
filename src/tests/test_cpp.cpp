@@ -38,6 +38,32 @@ int main() {
     CHECK(threw);
     CHECK(rt.abi_json(a).find("\"guest_language\":\"c++\"") != std::string::npos);
 
+    // Merged from PR #1: echo over request/reply with structured values, plus lifecycle.
+    atto::Protocol ep;
+    ep.receives("Echo", "value").sends("Echoed", "value");
+    auto echo = rt.spawn("echo", ep, [](atto::Turn &t) {
+        t.reply("Echoed", atto::Value::map({{"echoed", t.value()}}).encode());
+    });
+    atto::Value msg = atto::Value::map({{"z", atto::Value::list({1, 2.5, "three", nullptr, true})},
+                                        {"a", atto::ActorRef{echo}}});
+    auto r = rt.call(echo, "Echo", msg.encode());
+    auto got = atto::Value::decode(r.payload);
+    CHECK(r.type == "Echoed" && got.get("echoed") && *got.get("echoed") == msg);
+    CHECK(got.get("echoed")->get("a")->as_actor() == atto::ActorRef{echo});
+
+    atto::Protocol lp;
+    lp.receives("Get", "unit").sends("Value", "i64").sends("Bye", "i64").field("n", "i64", 0).on_start("i64").on_stop();
+    auto life = rt.spawn("life", lp, [](atto::Turn &t) {
+        if (t.is_start()) t.set_i64(0, atto::as_i64(t.payload()));
+        else if (t.is_stop()) t.send(ATTO_HOST, "Bye", atto::i64(t.get_i64(0)));
+        else t.reply("Value", atto::i64(t.get_i64(0)));
+    }, 4096, 0, atto::i64(7));
+    CHECK(atto::as_i64(rt.call(life, "Get").payload) == 7);
+    rt.stop(life);
+    rt.run();
+    CHECK(rt.recv(m) && m.type == "Bye" && atto::as_i64(m.payload) == 7);
+    CHECK(rt.state(life) == ATTO_ACTOR_STOPPED);
+
     std::printf("c++: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
 }

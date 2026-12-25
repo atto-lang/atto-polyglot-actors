@@ -38,8 +38,13 @@ public final class Turn {
     }
 
     public boolean isMigration() { return kind == 1; }
+    public boolean isStart() { return kind == 2; }
+    public boolean isStop() { return kind == 3; }
 
-    public Object value() { return Codec.decode(isMigration() ? "i64" : protocol.receives.get(type), payload); }
+    public Object value() {
+        String k = switch (kind) { case 1 -> "i64"; case 2 -> protocol.startKind; case 3 -> "unit"; default -> protocol.receives.get(type); };
+        return Codec.decode(k, payload);
+    }
 
     public void send(long to, String type, Object value) {
         byte[] b = Codec.encode(protocol.sends.get(type), value);
@@ -48,7 +53,13 @@ public final class Turn {
         }
     }
 
-    public void reply(String type, Object value) { send(sender, type, value); }
+    /** Answers an ask (at most once), or sends back to the sender for ordinary mail. */
+    public void reply(String type, Object value) {
+        byte[] b = Codec.encode(protocol.sends.get(type), value);
+        try (Arena a = Arena.ofConfined()) {
+            Native.check(Native.call(Native.turnReply, s, t, a.allocateFrom(type), Native.bytes(a, b), b.length), "turn_reply " + type);
+        }
+    }
 
     private int off(String field) {
         Integer o = protocol.offsets.get(field);

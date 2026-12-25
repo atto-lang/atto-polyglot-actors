@@ -28,7 +28,15 @@ extern "C" {
     pub fn atto_protocol_state(p: *mut atto_protocol, version: u32) -> atto_status;
     pub fn atto_protocol_field(p: *mut atto_protocol, name: *const c_char, kind: *const c_char, offset: u32) -> atto_status;
     pub fn atto_actor_spawn(sys: *mut atto_system, name: *const c_char, lang: *const c_char, p: *const atto_protocol,
-                            max_heap: u64, mailbox: u32, out: *mut u64) -> atto_status;
+                            init: *const u8, init_len: u32, max_heap: u64, mailbox: u32, out: *mut u64) -> atto_status;
+    pub fn atto_protocol_on_start(p: *mut atto_protocol, kind: *const c_char) -> atto_status;
+    pub fn atto_protocol_on_stop(p: *mut atto_protocol) -> atto_status;
+    pub fn atto_value_validate(buf: *const u8, len: u32) -> atto_status;
+    pub fn atto_ask(sys: *mut atto_system, to: u64, ty: *const c_char, payload: *const u8, len: u32, out: *mut u64) -> atto_status;
+    pub fn atto_ask_poll(sys: *mut atto_system, ask: u64, outcome: *mut i32, tb: *mut c_char, tcap: u32, tlen: *mut u32,
+                         pb: *mut u8, pcap: u32, plen: *mut u32) -> atto_status;
+    pub fn atto_ask_cancel(sys: *mut atto_system, ask: u64) -> atto_status;
+    pub fn atto_turn_reply(sys: *mut atto_system, turn: u64, ty: *const c_char, payload: *const u8, len: u32) -> atto_status;
     pub fn atto_actor_stop(sys: *mut atto_system, actor: u64) -> atto_status;
     pub fn atto_actor_state(sys: *mut atto_system, actor: u64, out: *mut i32) -> atto_status;
     pub fn atto_actor_upgrade(sys: *mut atto_system, actor: u64, next: *const atto_protocol) -> atto_status;

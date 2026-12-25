@@ -38,7 +38,7 @@ static atto_protocol *counter_proto(void) {
 static atto_actor_id spawn_counter(atto_system *s, uint64_t heap) {
     atto_protocol *p = counter_proto();
     atto_actor_id id = 0;
-    EQ(atto_actor_spawn(s, "counter", "c", p, heap, 0, &id), ATTO_OK);
+    EQ(atto_actor_spawn(s, "counter", "c", p, NULL, 0, heap, 0, &id), ATTO_OK);
     atto_protocol_destroy(p);
     return id;
 }
@@ -141,7 +141,7 @@ static void test_protocol_and_payload(void) {
     EQ(atto_protocol_field(p, "f", "i64", 0), ATTO_OK);
     EQ(atto_protocol_field(p, "g", "bool", 0), ATTO_E_INVALID_ARG);      /* overlap */
     atto_actor_id f;
-    EQ(atto_actor_spawn(s, "flags", "c", p, 64, 0, &f), ATTO_OK);
+    EQ(atto_actor_spawn(s, "flags", "c", p, NULL, 0, 64, 0, &f), ATTO_OK);
     atto_protocol_destroy(p);
     uint8_t two = 2, one = 1;
     EQ(atto_send(s, f, "Flag", &two, 1), ATTO_E_PAYLOAD);                /* bool must be 0/1 */
@@ -172,12 +172,12 @@ static void test_admission_budget_scope(void) {
     atto_system *s = new_sys(10000);
     atto_actor_id a, b;
     atto_protocol *p = counter_proto();
-    EQ(atto_actor_spawn(s, "a", "c", p, 8000, 0, &a), ATTO_OK);
-    EQ(atto_actor_spawn(s, "b", "c", p, 8000, 0, &b), ATTO_E_ADMISSION);
+    EQ(atto_actor_spawn(s, "a", "c", p, NULL, 0, 8000, 0, &a), ATTO_OK);
+    EQ(atto_actor_spawn(s, "b", "c", p, NULL, 0, 8000, 0, &b), ATTO_E_ADMISSION);
     uint64_t reserved; uint32_t live;
     atto_system_stats(s, &reserved, NULL, &live);
     CHECK(reserved == 8000 && live == 1);
-    EQ(atto_actor_spawn(s, "big", "c", p, (uint64_t)UINT32_MAX + 1, 0, &b), ATTO_E_INVALID_ARG);
+    EQ(atto_actor_spawn(s, "big", "c", p, NULL, 0, (uint64_t)UINT32_MAX + 1, 0, &b), ATTO_E_INVALID_ARG);
     atto_protocol_destroy(p);
 
     send_i64(s, a, "Inc", 1);
@@ -418,7 +418,7 @@ static void test_concurrent_pumps(void) {
     atto_actor_id ids[ACTORS];
     for (int i = 0; i < ACTORS; i++) {
         atto_protocol *p = counter_proto();
-        atto_actor_spawn(s, "c", "c", p, 4096, MSGS + 1, &ids[i]);
+        atto_actor_spawn(s, "c", "c", p, NULL, 0, 4096, MSGS + 1, &ids[i]);
         atto_protocol_destroy(p);
         for (int m = 0; m < MSGS; m++) send_i64(s, ids[i], "Inc", 1);
     }
@@ -435,6 +435,207 @@ static void test_concurrent_pumps(void) {
     atto_system_destroy(s);
 }
 
+/* ---- merged from PR #1: structured values, lifecycle hooks, request/reply ---- */
+
+/* Tiny encoder for tests (bindings each have an idiomatic one). */
+typedef struct { uint8_t b[512]; uint32_t n; } vbuf;
+static void vb_u8(vbuf *v, uint8_t x) { v->b[v->n++] = x; }
+static void vb_u32(vbuf *v, uint32_t x) { for (int i = 0; i < 4; i++) vb_u8(v, (uint8_t)(x >> (8 * i))); }
+static void vb_raw(vbuf *v, const void *p, uint32_t n) { memcpy(v->b + v->n, p, n); v->n += n; }
+static void vb_str(vbuf *v, const char *s) { vb_u8(v, ATTO_VALUE_STR); vb_u32(v, (uint32_t)strlen(s)); vb_raw(v, s, (uint32_t)strlen(s)); }
+static void vb_i64(vbuf *v, int64_t x) { uint8_t e[8]; atto_encode_i64(x, e); vb_u8(v, ATTO_VALUE_I64); vb_raw(v, e, 8); }
+static void vb_key(vbuf *v, const char *k) { vb_u32(v, (uint32_t)strlen(k)); vb_raw(v, k, (uint32_t)strlen(k)); }
+
+static void test_value_codec(void) {
+    vbuf v = {{0}, 0};
+    /* {"a": [1, "x", nil, true], "b": {"c": actor 7}} */
+    vb_u8(&v, ATTO_VALUE_MAP); vb_u32(&v, 2);
+    vb_key(&v, "a"); vb_u8(&v, ATTO_VALUE_LIST); vb_u32(&v, 4);
+    vb_i64(&v, 1); vb_str(&v, "x"); vb_u8(&v, ATTO_VALUE_NIL); vb_u8(&v, ATTO_VALUE_BOOL); vb_u8(&v, 1);
+    vb_key(&v, "b"); vb_u8(&v, ATTO_VALUE_MAP); vb_u32(&v, 1);
+    vb_key(&v, "c"); vb_u8(&v, ATTO_VALUE_ACTOR); vb_raw(&v, "\x07\0\0\0\0\0\0\0", 8);
+    EQ(atto_value_validate(v.b, v.n), ATTO_OK);
+    EQ(atto_value_validate(v.b, v.n - 1), ATTO_E_PAYLOAD);              /* truncated */
+    uint8_t trailing[600]; memcpy(trailing, v.b, v.n); trailing[v.n] = 0;
+    EQ(atto_value_validate(trailing, v.n + 1), ATTO_E_PAYLOAD);         /* trailing bytes */
+    EQ(atto_value_validate(NULL, 0), ATTO_E_PAYLOAD);
+    EQ(atto_value_validate((const uint8_t *)"\x09", 1), ATTO_E_PAYLOAD); /* unknown tag */
+    EQ(atto_value_validate((const uint8_t *)"\x01\x02", 2), ATTO_E_PAYLOAD); /* bool 2 */
+
+    vbuf u = {{0}, 0};  /* unsorted keys */
+    vb_u8(&u, ATTO_VALUE_MAP); vb_u32(&u, 2);
+    vb_key(&u, "b"); vb_u8(&u, ATTO_VALUE_NIL); vb_key(&u, "a"); vb_u8(&u, ATTO_VALUE_NIL);
+    EQ(atto_value_validate(u.b, u.n), ATTO_E_PAYLOAD);
+    vbuf d = {{0}, 0};  /* duplicate keys */
+    vb_u8(&d, ATTO_VALUE_MAP); vb_u32(&d, 2);
+    vb_key(&d, "a"); vb_u8(&d, ATTO_VALUE_NIL); vb_key(&d, "a"); vb_u8(&d, ATTO_VALUE_NIL);
+    EQ(atto_value_validate(d.b, d.n), ATTO_E_PAYLOAD);
+    vbuf pfx = {{0}, 0}; /* "a" < "ab": prefix sorts first */
+    vb_u8(&pfx, ATTO_VALUE_MAP); vb_u32(&pfx, 2);
+    vb_key(&pfx, "a"); vb_u8(&pfx, ATTO_VALUE_NIL); vb_key(&pfx, "ab"); vb_u8(&pfx, ATTO_VALUE_NIL);
+    EQ(atto_value_validate(pfx.b, pfx.n), ATTO_OK);
+    vbuf bad = {{0}, 0}; /* invalid UTF-8 inside a nested string */
+    vb_u8(&bad, ATTO_VALUE_LIST); vb_u32(&bad, 1); vb_u8(&bad, ATTO_VALUE_STR); vb_u32(&bad, 1); vb_u8(&bad, 0xFF);
+    EQ(atto_value_validate(bad.b, bad.n), ATTO_E_PAYLOAD);
+    vbuf big = {{0}, 0}; /* a list claiming 2^32-1 items in 5 bytes */
+    vb_u8(&big, ATTO_VALUE_LIST); vb_u32(&big, UINT32_MAX);
+    EQ(atto_value_validate(big.b, big.n), ATTO_E_PAYLOAD);
+    vbuf deep = {{0}, 0}; /* depth 65 */
+    for (int i = 0; i <= ATTO_VALUE_MAX_DEPTH; i++) { vb_u8(&deep, ATTO_VALUE_LIST); vb_u32(&deep, 1); }
+    vb_u8(&deep, ATTO_VALUE_NIL);
+    EQ(atto_value_validate(deep.b, deep.n), ATTO_E_PAYLOAD);
+    vbuf ok64 = {{0}, 0}; /* depth 64 is fine */
+    for (int i = 0; i < ATTO_VALUE_MAX_DEPTH; i++) { vb_u8(&ok64, ATTO_VALUE_LIST); vb_u32(&ok64, 1); }
+    vb_u8(&ok64, ATTO_VALUE_NIL);
+    EQ(atto_value_validate(ok64.b, ok64.n), ATTO_OK);
+}
+
+/* PR #1's echo actor, over asks: reply {"echoed": msg}. */
+static atto_actor_id spawn_echo(atto_system *s) {
+    atto_protocol *p; atto_protocol_create(&p);
+    atto_protocol_receives(p, "Echo", "value");
+    atto_protocol_receives(p, "Ignore", "unit");
+    atto_protocol_receives(p, "Crash", "unit");
+    atto_protocol_sends(p, "Echoed", "value");
+    atto_actor_id id = 0;
+    EQ(atto_actor_spawn(s, "echo", "c", p, NULL, 0, 4096, 0, &id), ATTO_OK);
+    atto_protocol_destroy(p);
+    return id;
+}
+
+static atto_status echo_turn(atto_system *s, atto_turn_id t) {
+    char type[16]; uint8_t pl[512]; uint32_t tl, plen;
+    if (atto_turn_message(s, t, type, sizeof type, &tl, pl, sizeof pl, &plen) != ATTO_OK) return ATTO_E_GUEST_FAULT;
+    if (strcmp(type, "Crash") == 0) return ATTO_E_GUEST_FAULT;
+    if (strcmp(type, "Echo") != 0) return ATTO_OK;           /* Ignore: no reply */
+    vbuf r = {{0}, 0};
+    vb_u8(&r, ATTO_VALUE_MAP); vb_u32(&r, 1); vb_key(&r, "echoed"); vb_raw(&r, pl, plen);
+    if (atto_turn_reply(s, t, "Echoed", r.b, r.n) != ATTO_OK) return ATTO_E_GUEST_FAULT;
+    if (atto_turn_reply(s, t, "Echoed", r.b, r.n) != ATTO_E_STATE) return ATTO_E_GUEST_FAULT; /* at most once */
+    return ATTO_OK;
+}
+
+static void test_asks(void) {
+    atto_system *s = new_sys(1 << 20);
+    atto_actor_id e = spawn_echo(s);
+    vbuf msg = {{0}, 0}; vb_str(&msg, "hello from c");
+    atto_ask_id k1, k2, k3, k4;
+    EQ(atto_ask(s, e, "Echo", msg.b, msg.n, &k1), ATTO_OK);
+    EQ(atto_ask(s, e, "Ignore", NULL, 0, &k2), ATTO_OK);
+    int32_t outcome = 99; char type[16]; uint8_t pl[512]; uint32_t tl, plen;
+    EQ(atto_ask_poll(s, k1, &outcome, type, sizeof type, &tl, pl, sizeof pl, &plen), ATTO_IDLE);
+    atto_turn_id t;
+    while (atto_next_turn(s, &t) == ATTO_OK) atto_turn_end(s, t, echo_turn(s, t));
+    EQ(atto_ask_poll(s, k1, &outcome, NULL, 0, &tl, NULL, 0, &plen), ATTO_E_BUFFER);   /* length query keeps it */
+    EQ(atto_ask_poll(s, k1, &outcome, type, sizeof type, &tl, pl, sizeof pl, &plen), ATTO_OK);
+    CHECK(outcome == ATTO_OK && strcmp(type, "Echoed") == 0);
+    vbuf want = {{0}, 0}; vb_u8(&want, ATTO_VALUE_MAP); vb_u32(&want, 1); vb_key(&want, "echoed"); vb_raw(&want, msg.b, msg.n);
+    CHECK(plen == want.n && memcmp(pl, want.b, want.n) == 0);
+    EQ(atto_ask_poll(s, k1, &outcome, type, sizeof type, &tl, pl, sizeof pl, &plen), ATTO_E_TICKET);  /* consumed */
+    EQ(atto_ask_poll(s, k2, &outcome, type, sizeof type, &tl, pl, sizeof pl, &plen), ATTO_OK);
+    CHECK(outcome == ATTO_E_NO_REPLY && plen == 0);
+    EQ(atto_host_recv(s, NULL, NULL, 0, NULL, NULL, 0, NULL), ATTO_IDLE);     /* replies never hit the outbox */
+
+    /* Not an ask: turn_reply is a plain send to the sender (host outbox). */
+    EQ(atto_send(s, e, "Echo", msg.b, msg.n), ATTO_OK);
+    while (atto_next_turn(s, &t) == ATTO_OK) {
+        char ty[16]; uint8_t p2[512]; uint32_t a, b;
+        atto_turn_message(s, t, ty, sizeof ty, &a, p2, sizeof p2, &b);
+        vbuf r = {{0}, 0}; vb_u8(&r, ATTO_VALUE_MAP); vb_u32(&r, 1); vb_key(&r, "echoed"); vb_raw(&r, p2, b);
+        EQ(atto_turn_reply(s, t, "Echoed", r.b, r.n), ATTO_OK);
+        atto_turn_end(s, t, ATTO_OK);
+    }
+    EQ(atto_host_recv(s, NULL, type, sizeof type, &tl, pl, sizeof pl, &plen), ATTO_OK);
+
+    /* Fault settles with the fault; queued asks behind it settle STALE. Cancelled asks vanish. */
+    EQ(atto_ask(s, e, "Crash", NULL, 0, &k3), ATTO_OK);
+    EQ(atto_ask(s, e, "Echo", msg.b, msg.n, &k4), ATTO_OK);
+    atto_ask_id k5;
+    EQ(atto_ask(s, e, "Echo", msg.b, msg.n, &k5), ATTO_OK);
+    EQ(atto_ask_cancel(s, k5), ATTO_OK);
+    while (atto_next_turn(s, &t) == ATTO_OK) atto_turn_end(s, t, echo_turn(s, t));
+    EQ(atto_ask_poll(s, k3, &outcome, type, sizeof type, &tl, pl, sizeof pl, &plen), ATTO_OK);
+    CHECK(outcome == ATTO_E_GUEST_FAULT);
+    EQ(atto_ask_poll(s, k4, &outcome, type, sizeof type, &tl, pl, sizeof pl, &plen), ATTO_OK);
+    CHECK(outcome == ATTO_E_STALE);
+    EQ(atto_ask_poll(s, k5, &outcome, type, sizeof type, &tl, pl, sizeof pl, &plen), ATTO_E_TICKET);
+    atto_ask_id k6;
+    EQ(atto_ask(s, e, "Echo", msg.b, msg.n, &k6), ATTO_E_STATE);            /* actor failed */
+    while (atto_next_control(s, NULL, NULL, NULL) == ATTO_OK) {}
+    atto_system_destroy(s);
+}
+
+/* PR #1's on_spawn(init)/on_terminate, as START and STOP turns. */
+static void test_lifecycle(void) {
+    atto_system *s = new_sys(1 << 20);
+    atto_protocol *p; atto_protocol_create(&p);
+    atto_protocol_receives(p, "Inc", "i64");
+    atto_protocol_sends(p, "Bye", "i64");
+    atto_protocol_field(p, "count", "i64", 0);
+    EQ(atto_protocol_on_start(p, "i64"), ATTO_OK);
+    EQ(atto_protocol_on_stop(p), ATTO_OK);
+    EQ(atto_protocol_on_start(p, "nope"), ATTO_E_INVALID_ARG);
+    uint8_t init[8]; atto_encode_i64(100, init);
+    atto_actor_id c, bad;
+    EQ(atto_actor_spawn(s, "c", "c", p, init, 4, 4096, 0, &bad), ATTO_E_PAYLOAD);     /* init checked at spawn */
+    uint64_t reserved; atto_system_stats(s, &reserved, NULL, NULL);
+    CHECK(reserved == 0);                                                            /* nothing admitted */
+    EQ(atto_actor_spawn(s, "c", "c", p, init, 8, 4096, 0, &c), ATTO_OK);
+    char *json = (char *)malloc(1024); uint32_t jl;
+    EQ(atto_actor_abi_json(s, c, json, 1024, &jl), ATTO_OK);
+    CHECK(strstr(json, "\"lifecycle\":{\"start\":\"i64\",\"stop\":true}") != NULL);
+    free(json);
+    send_i64(s, c, "Inc", 5);                       /* queued before START ran: START still goes first */
+    atto_turn_id t; int32_t kind; char type[16]; uint8_t pl[8]; uint32_t tl, plen;
+    EQ(atto_next_turn(s, &t), ATTO_OK);
+    atto_turn_info(s, t, NULL, NULL, &kind);
+    atto_turn_message(s, t, type, sizeof type, &tl, pl, sizeof pl, &plen);
+    CHECK(kind == ATTO_TURN_START && strcmp(type, "$start") == 0 && atto_decode_i64(pl) == 100);
+    atto_heap_set_i64(s, t, 0, atto_decode_i64(pl));
+    atto_turn_end(s, t, ATTO_OK);
+    EQ(atto_next_turn(s, &t), ATTO_OK);
+    atto_turn_info(s, t, NULL, NULL, &kind);
+    CHECK(kind == ATTO_TURN_MESSAGE);
+    int64_t count; atto_heap_get_i64(s, t, 0, &count);
+    atto_heap_set_i64(s, t, 0, count + 5);
+    EQ(atto_actor_stop(s, c), ATTO_OK);             /* mid-turn: STOP follows this turn */
+    EQ(atto_actor_stop(s, c), ATTO_OK);             /* idempotent */
+    atto_turn_end(s, t, ATTO_OK);
+    int32_t st; atto_actor_state(s, c, &st);
+    CHECK(st == ATTO_ACTOR_RUNNING);
+    EQ(atto_next_turn(s, &t), ATTO_OK);
+    atto_turn_info(s, t, NULL, NULL, &kind);
+    CHECK(kind == ATTO_TURN_STOP);
+    atto_ticket_id tk;
+    EQ(atto_turn_ticket(s, t, &tk), ATTO_E_STATE);
+    atto_heap_get_i64(s, t, 0, &count);
+    uint8_t bye[8]; atto_encode_i64(count, bye);
+    EQ(atto_turn_send(s, t, ATTO_HOST, "Bye", bye, 8), ATTO_OK);
+    atto_turn_end(s, t, ATTO_OK);
+    atto_actor_state(s, c, &st);
+    CHECK(st == ATTO_ACTOR_STOPPED);
+    EQ(atto_host_recv(s, NULL, type, sizeof type, &tl, pl, sizeof pl, &plen), ATTO_OK);
+    CHECK(strcmp(type, "Bye") == 0 && atto_decode_i64(pl) == 105);   /* farewell committed */
+
+    /* A START fault fails closed (PR #1: on_spawn != 0 rejects the actor). */
+    atto_actor_id f;
+    EQ(atto_actor_spawn(s, "f", "c", p, init, 8, 4096, 0, &f), ATTO_OK);
+    EQ(atto_next_turn(s, &t), ATTO_OK);
+    atto_turn_end(s, t, ATTO_E_GUEST_FAULT);
+    atto_actor_state(s, f, &st);
+    CHECK(st == ATTO_ACTOR_FAILED);
+    /* Stopped before START ran: retired without any turn. */
+    EQ(atto_actor_spawn(s, "g", "c", p, init, 8, 4096, 0, &f), ATTO_OK);
+    EQ(atto_actor_stop(s, f), ATTO_OK);
+    EQ(atto_next_turn(s, &t), ATTO_IDLE);
+    /* init without on_start is rejected. */
+    atto_protocol *q; atto_protocol_create(&q);
+    EQ(atto_actor_spawn(s, "h", "c", q, init, 8, 4096, 0, &f), ATTO_E_INVALID_ARG);
+    atto_protocol_destroy(q);
+    atto_protocol_destroy(p);
+    atto_system_destroy(s);
+}
+
 int main(void) {
     test_abi_negotiation();
     test_counter_roundtrip();
@@ -447,6 +648,9 @@ int main(void) {
     test_hot_upgrade();
     test_abi_json_and_scalars();
     test_concurrent_pumps();
+    test_value_codec();
+    test_asks();
+    test_lifecycle();
     printf("core: %d/%d checks passed\n", checks - failures, checks);
     return failures ? 1 : 0;
 }

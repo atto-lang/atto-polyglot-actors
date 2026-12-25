@@ -105,12 +105,28 @@ static napi_value f_protocol_state(napi_env env, napi_callback_info info) {
     ARGS(2);
     return num(env, atto_protocol_state(PROTO(env, argv[0]), get_u32(env, argv[1])));
 }
+static napi_value f_protocol_on_start(napi_env env, napi_callback_info info) {
+    ARGS(2);
+    char *k = get_str(env, argv[1]);
+    atto_status st = atto_protocol_on_start(PROTO(env, argv[0]), k);
+    free(k);
+    return num(env, st);
+}
+static napi_value f_protocol_on_stop(napi_env env, napi_callback_info info) {
+    ARGS(1); return num(env, atto_protocol_on_stop(PROTO(env, argv[0])));
+}
+static napi_value f_value_validate(napi_env env, napi_callback_info info) {
+    ARGS(1); uint8_t *d; uint32_t n; get_bytes(env, argv[0], &d, &n);
+    return num(env, atto_value_validate(d, n));
+}
+/* (sys, name, lang, proto, init, maxHeap, mailbox) */
 static napi_value f_actor_spawn(napi_env env, napi_callback_info info) {
-    ARGS(6);
+    ARGS(7);
     char *name = get_str(env, argv[1]), *lang = get_str(env, argv[2]);
+    uint8_t *init; uint32_t init_len; get_bytes(env, argv[4], &init, &init_len);
     atto_actor_id id = 0;
-    atto_status st = atto_actor_spawn(SYS(env, argv[0]), name, lang, PROTO(env, argv[3]),
-                                      get_big(env, argv[4]), get_u32(env, argv[5]), &id);
+    atto_status st = atto_actor_spawn(SYS(env, argv[0]), name, lang, PROTO(env, argv[3]), init, init_len,
+                                      get_big(env, argv[5]), get_u32(env, argv[6]), &id);
     free(name); free(lang);
     napi_value out[2] = {num(env, st), big(env, id)};
     return tuple(env, out, 2);
@@ -147,6 +163,42 @@ static napi_value f_send(napi_env env, napi_callback_info info) {
     ARGS(4);
     char *type = get_str(env, argv[2]); uint8_t *d; uint32_t n; get_bytes(env, argv[3], &d, &n);
     atto_status st = atto_send(SYS(env, argv[0]), get_big(env, argv[1]), type, d, n);
+    free(type);
+    return num(env, st);
+}
+static napi_value f_ask(napi_env env, napi_callback_info info) {
+    ARGS(4);
+    char *type = get_str(env, argv[2]); uint8_t *d; uint32_t n; get_bytes(env, argv[3], &d, &n);
+    atto_ask_id k = 0;
+    atto_status st = atto_ask(SYS(env, argv[0]), get_big(env, argv[1]), type, d, n, &k);
+    free(type);
+    napi_value out[2] = {num(env, st), big(env, k)};
+    return tuple(env, out, 2);
+}
+/* [status, outcome, type|null, payload|null] */
+static napi_value f_ask_poll(napi_env env, napi_callback_info info) {
+    ARGS(2);
+    atto_system *s = SYS(env, argv[0]); atto_ask_id k = get_big(env, argv[1]);
+    int32_t outcome = 0; uint32_t tl = 0, pl = 0;
+    atto_status st = atto_ask_poll(s, k, &outcome, NULL, 0, &tl, NULL, 0, &pl);
+    napi_value out[4] = {num(env, st), num(env, outcome), NULL, NULL};
+    napi_get_null(env, &out[2]); napi_get_null(env, &out[3]);
+    if (st == ATTO_E_BUFFER) {
+        char *tb = malloc(tl + 1); uint8_t *pb = malloc(pl ? pl : 1);
+        st = atto_ask_poll(s, k, &outcome, tb, tl + 1, &tl, pb, pl, &pl);
+        out[0] = num(env, st); out[1] = num(env, outcome);
+        if (st == ATTO_OK) { napi_create_string_utf8(env, tb, tl, &out[2]); out[3] = buffer(env, pb, pl); }
+        free(tb); free(pb);
+    }
+    return tuple(env, out, 4);
+}
+static napi_value f_ask_cancel(napi_env env, napi_callback_info info) {
+    ARGS(2); return num(env, atto_ask_cancel(SYS(env, argv[0]), get_big(env, argv[1])));
+}
+static napi_value f_turn_reply(napi_env env, napi_callback_info info) {
+    ARGS(4);
+    char *type = get_str(env, argv[2]); uint8_t *d; uint32_t n; get_bytes(env, argv[3], &d, &n);
+    atto_status st = atto_turn_reply(SYS(env, argv[0]), get_big(env, argv[1]), type, d, n);
     free(type);
     return num(env, st);
 }
@@ -278,6 +330,9 @@ static napi_value init(napi_env env, napi_value exports) {
         EXPORT("nextControl", f_next_control), EXPORT("heapGet", f_heap_get), EXPORT("heapSet", f_heap_set),
         EXPORT("heapAlloc", f_heap_alloc), EXPORT("heapRead", f_heap_read), EXPORT("heapWrite", f_heap_write),
         EXPORT("turnTicket", f_turn_ticket), EXPORT("wake", f_wake), EXPORT("ticketCancel", f_ticket_cancel),
+        EXPORT("protocolOnStart", f_protocol_on_start), EXPORT("protocolOnStop", f_protocol_on_stop),
+        EXPORT("valueValidate", f_value_validate), EXPORT("ask", f_ask), EXPORT("askPoll", f_ask_poll),
+        EXPORT("askCancel", f_ask_cancel), EXPORT("turnReply", f_turn_reply),
     };
     napi_define_properties(env, exports, sizeof d / sizeof d[0], d);
     return exports;

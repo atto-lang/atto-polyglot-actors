@@ -109,5 +109,44 @@ using (var rt = new Runtime())
     Check(j.Contains("\"substrate\":\"clr\"") && j.Contains("\"guest_language\":\"fsharp\""), "attoabi");
 }
 
+// ---- merged from PR #1: echo over request/reply with structured values, lifecycle ----
+using (var rt = new Runtime())
+{
+    var e = rt.Spawn("echo", new Protocol().Receives("Echo", "value").Receives("Ignore", "unit").Sends("Echoed", "value"),
+        t => { if (t.Type == "Echo") t.Reply("Echoed", new Dictionary<string, object?> { ["echoed"] = t.Value }); });
+    var msg = new Dictionary<string, object?>
+    {
+        ["z"] = new List<object?> { 1L, 2.5, "three", null, true },
+        ["a"] = new ActorRef(e),
+        ["nested"] = new Dictionary<string, object?> { ["k"] = new Dictionary<string, object?>() },
+    };
+    var r = rt.Call(e, "Echo", msg);
+    Check(r.Type == "Echoed" && Values.Encode(r.Value).AsSpan().SequenceEqual(Values.Encode(new Dictionary<string, object?> { ["echoed"] = msg })), "echo round trip");
+    var echoed = (Dictionary<string, object?>)((Dictionary<string, object?>)r.Value!)["echoed"]!;
+    Check(echoed["a"] is ActorRef ar && ar.Id == e, "actor ref survives");
+    Check(Values.Encode(new Dictionary<string, object?> { ["b"] = 1L, ["a"] = 2L }).AsSpan()
+        .SequenceEqual(Values.Encode(new Dictionary<string, object?> { ["a"] = 2L, ["b"] = 1L })), "canonical");
+    Expect(Status.NoReply, () => rt.Call(e, "Ignore"), "no reply");
+    Expect(Status.Payload, () => rt.SendRaw(e, "Echo", [7, 2, 0, 0, 0]), "truncated map");
+}
+
+using (var rt = new Runtime())
+{
+    var p = new Protocol().Receives("Get", "unit").Sends("Value", "i64").Sends("Bye", "i64").Field("n", "i64", 0).OnStart("i64").OnStop();
+    var a = rt.Spawn("life", p, t =>
+    {
+        if (t.IsStart) t.SetI64("n", (long)t.Value!);
+        else if (t.IsStop) t.Send(Status.Host, "Bye", t.GetI64("n"));
+        else t.Reply("Value", t.GetI64("n"));
+    }, 4096, init: 7L);
+    var r = rt.Call(a, "Get");
+    Check(r.Type == "Value" && (long)r.Value! == 7, "start init");
+    rt.Stop(a);
+    rt.Run();
+    var m = rt.Recv();
+    Check(m is { } mm && mm.Sender == a && mm.Type == "Bye" && I64(m) == 7, "stop farewell");
+    Check(rt.State(a) == Status.Stopped, "stopped");
+}
+
 Console.WriteLine($"dotnet: {passed} passed, {failed} failed");
 return failed == 0 ? 0 : 1;

@@ -107,3 +107,40 @@ attoabi_descriptor_test() ->
     ?assertNotEqual(nomatch, binary:match(J, <<"\"substrate\":\"beam\"">>)),
     ?assertNotEqual(nomatch, binary:match(J, <<"\"guest_language\":\"erlang\"">>)),
     atto_actors:close(Rt1).
+
+%% ---- merged from PR #1: echo over request/reply with structured values, lifecycle ----
+
+echo_call_with_structured_values_test() ->
+    Rt0 = atto_actors:new(),
+    P = atto_actors:protocol(#{receives => #{'Echo' => value, 'Ignore' => unit}, sends => #{'Echoed' => value}}),
+    {E, Rt1} = atto_actors:spawn(Rt0, <<"echo">>, P, fun
+        (T = #{type := <<"Echo">>}) -> atto_actors:reply(T, <<"Echoed">>, #{<<"echoed">> => atto_actors:value(T)});
+        (_) -> ok
+    end),
+    Msg = #{<<"z">> => [1, 2.5, <<"three">>, null, true, {bytes, <<0, 255>>}], <<"a">> => {actor, E},
+            <<"nested">> => #{<<"k">> => #{}}},
+    {{<<"Echoed">>, Got}, Rt2} = atto_actors:call(Rt1, E, <<"Echo">>, Msg),
+    ?assertEqual(#{<<"echoed">> => Msg}, Got),
+    ?assertEqual(atto_actors:encode_value(#{b => 1, a => 2}), atto_actors:encode_value(#{<<"a">> => 2, <<"b">> => 1})),
+    ?assertError({atto, no_reply, _}, atto_actors:call(Rt2, E, <<"Ignore">>, undefined)),
+    ?assertError({atto, payload, _}, atto_actors:send_raw(Rt2, E, <<"Echo">>, <<7, 2, 0, 0, 0>>)),
+    atto_actors:close(Rt2).
+
+lifecycle_start_and_stop_test() ->
+    Rt0 = atto_actors:new(),
+    P = atto_actors:protocol(#{receives => #{'Get' => unit}, sends => #{'Value' => i64, 'Bye' => i64},
+                               fields => #{n => {i64, 0}}, on_start => i64, on_stop => true}),
+    {A, Rt1} = atto_actors:spawn(Rt0, <<"life">>, P, fun(T) ->
+        case {atto_actors:is_start(T), atto_actors:is_stop(T)} of
+            {true, _} -> atto_actors:set_i64(T, n, atto_actors:value(T));
+            {_, true} -> atto_actors:send(T, 0, <<"Bye">>, atto_actors:get_i64(T, n));
+            _ -> atto_actors:reply(T, <<"Value">>, atto_actors:get_i64(T, n))
+        end
+    end, 4096, 7),
+    {{<<"Value">>, 7}, Rt2} = atto_actors:call(Rt1, A, <<"Get">>, undefined),
+    atto_actors:stop(Rt2, A),
+    {1, Rt3} = atto_actors:run(Rt2),
+    {A, <<"Bye">>, Payload} = atto_actors:recv(Rt3),
+    ?assertEqual(7, atto_actors:decode(<<"i64">>, Payload)),
+    ?assertEqual(stopped, atto_actors:state(Rt3, A)),
+    atto_actors:close(Rt3).

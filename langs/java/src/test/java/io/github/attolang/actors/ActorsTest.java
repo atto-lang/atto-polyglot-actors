@@ -114,6 +114,37 @@ public final class ActorsTest {
             check(j.contains("\"substrate\":\"jvm\"") && j.contains("\"guest_language\":\"java\""), "attoabi");
         }
 
+        // ---- merged from PR #1: echo over request/reply with structured values, lifecycle ----
+        try (Runtime rt = new Runtime()) {
+            long e = rt.spawn("echo", new Protocol().receives("Echo", "value").receives("Ignore", "unit").sends("Echoed", "value"),
+                t -> { if (t.type.equals("Echo")) t.reply("Echoed", Map.of("echoed", t.value())); });
+            Map<String, Object> msg = new java.util.LinkedHashMap<>();
+            msg.put("a", new Values.ActorRef(e));
+            msg.put("nested", Map.of("k", Map.of()));
+            msg.put("z", java.util.Arrays.asList(1L, 2.5, "three", null, true));
+            Runtime.Reply r = rt.call(e, "Echo", msg);
+            check("Echoed".equals(r.type()) && r.value().equals(Map.of("echoed", msg)), "echo round trip " + r);
+            check(java.util.Arrays.equals(Values.encode(Map.of("b", 1L, "a", 2L)), Values.encode(new java.util.TreeMap<>(Map.of("a", 2L, "b", 1L)))), "canonical");
+            expect(Status.NO_REPLY, () -> rt.call(e, "Ignore", null), "no reply");
+            expect(Status.PAYLOAD, () -> rt.sendRaw(e, "Echo", new byte[] {7, 2, 0, 0, 0}), "truncated map");
+        }
+
+        try (Runtime rt = new Runtime()) {
+            Protocol p = new Protocol().receives("Get", "unit").sends("Value", "i64").sends("Bye", "i64")
+                .field("n", "i64", 0).onStart("i64").onStop();
+            long a = rt.spawn("life", p, t -> {
+                if (t.isStart()) t.setI64("n", (long) t.value());
+                else if (t.isStop()) t.send(Status.HOST, "Bye", t.getI64("n"));
+                else t.reply("Value", t.getI64("n"));
+            }, 4096, 0, 7L);
+            check(rt.call(a, "Get", null).equals(new Runtime.Reply("Value", 7L)), "start init");
+            rt.stop(a);
+            rt.run();
+            Runtime.Message m = rt.recv();
+            check(m.sender() == a && m.type().equals("Bye") && Codec.i64(m.payload()) == 7, "stop farewell");
+            check(rt.state(a) == Status.STOPPED, "stopped");
+        }
+
         System.out.println("java: " + passed + " passed, " + failures + " failed");
         System.exit(failures == 0 ? 0 : 1);
     }

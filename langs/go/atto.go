@@ -14,9 +14,11 @@ package atto
 import "C"
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math"
+	"sort"
 	"sync"
 	"unsafe"
 )
@@ -45,6 +47,7 @@ const (
 	State       = -14
 	GuestFault  = -15
 	NoMemory    = -16
+	NoReply     = -17
 )
 
 const (
@@ -95,6 +98,137 @@ func EncodeBool(v bool) []byte {
 	return []byte{0}
 }
 
+// ---- structured values ("value" kind; canonical encoding in actor.h) ------------------
+//
+// Go mapping: nil, bool, int64/int (i64), float64 (f64), string (str), Bytes (bytes),
+// []any (list), map[string]any (map), ActorRef (actor).
+
+// ActorRef is an actor id carried inside a value: an address for mail, not authority.
+type ActorRef uint64
+
+// Bytes marks a byte string (as opposed to UTF-8 text).
+type Bytes []byte
+
+// EncodeValue encodes v canonically (map keys sorted by bytes).
+func EncodeValue(v any) ([]byte, error) {
+	var b bytes.Buffer
+	if err := writeValue(&b, v); err != nil {
+		return nil, err
+	}
+	return b.Bytes(), nil
+}
+
+func writeValue(b *bytes.Buffer, v any) error {
+	u32 := func(n int) { var t [4]byte; binary.LittleEndian.PutUint32(t[:], uint32(n)); b.Write(t[:]) }
+	u64 := func(n uint64) { var t [8]byte; binary.LittleEndian.PutUint64(t[:], n); b.Write(t[:]) }
+	switch x := v.(type) {
+	case nil:
+		b.WriteByte(0)
+	case bool:
+		b.WriteByte(1)
+		if x {
+			b.WriteByte(1)
+		} else {
+			b.WriteByte(0)
+		}
+	case ActorRef:
+		b.WriteByte(8)
+		u64(uint64(x))
+	case int64:
+		b.WriteByte(2)
+		u64(uint64(x))
+	case int:
+		return writeValue(b, int64(x))
+	case float64:
+		b.WriteByte(3)
+		u64(math.Float64bits(x))
+	case string:
+		b.WriteByte(4)
+		u32(len(x))
+		b.WriteString(x)
+	case Bytes:
+		b.WriteByte(5)
+		u32(len(x))
+		b.Write(x)
+	case []any:
+		b.WriteByte(6)
+		u32(len(x))
+		for _, e := range x {
+			if err := writeValue(b, e); err != nil {
+				return err
+			}
+		}
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys) // Go string order is bytewise
+		b.WriteByte(7)
+		u32(len(keys))
+		for _, k := range keys {
+			u32(len(k))
+			b.WriteString(k)
+			if err := writeValue(b, x[k]); err != nil {
+				return err
+			}
+		}
+	default:
+		return fmt.Errorf("atto: cannot encode %T as a value", v)
+	}
+	return nil
+}
+
+// DecodeValue validates b with the core, then decodes it.
+func DecodeValue(b []byte) (any, error) {
+	p, n := cbytes(b)
+	defer C.free(unsafe.Pointer(p))
+	if err := check(C.atto_value_validate(p, n), "value"); err != nil {
+		return nil, err
+	}
+	pos := 0
+	return readValue(b, &pos), nil
+}
+
+func readValue(b []byte, p *int) any { // input already validated
+	tag := b[*p]
+	*p++
+	rd := func(n int) []byte { s := b[*p : *p+n]; *p += n; return s }
+	switch tag {
+	case 0:
+		return nil
+	case 1:
+		return rd(1)[0] == 1
+	case 2:
+		return int64(binary.LittleEndian.Uint64(rd(8)))
+	case 3:
+		return math.Float64frombits(binary.LittleEndian.Uint64(rd(8)))
+	case 8:
+		return ActorRef(binary.LittleEndian.Uint64(rd(8)))
+	}
+	n := int(binary.LittleEndian.Uint32(rd(4)))
+	switch tag {
+	case 4:
+		return string(rd(n))
+	case 5:
+		return Bytes(append([]byte(nil), rd(n)...))
+	case 6:
+		l := make([]any, 0, n)
+		for i := 0; i < n; i++ {
+			l = append(l, readValue(b, p))
+		}
+		return l
+	default:
+		m := make(map[string]any, n)
+		for i := 0; i < n; i++ {
+			kl := int(binary.LittleEndian.Uint32(rd(4)))
+			k := string(rd(kl))
+			m[k] = readValue(b, p)
+		}
+		return m
+	}
+}
+
 // cbytes copies b into C memory (cgo forbids passing Go pointers that C might retain;
 // the core copies anyway, but this keeps the rules obvious). Caller frees.
 func cbytes(b []byte) (*C.uint8_t, C.uint32_t) {
@@ -110,8 +244,9 @@ func cstr(s string) *C.char { return C.CString(s) }
 
 // Protocol is the language-neutral protocol + state schema; copied by the runtime at spawn.
 type Protocol struct {
-	raw    *C.atto_protocol
-	fields map[string]uint32
+	raw       *C.atto_protocol
+	fields    map[string]uint32
+	StartKind string // set by OnStart
 }
 
 func NewProtocol() (*Protocol, error) {
@@ -143,6 +278,20 @@ func (p *Protocol) Sends(ty, kind string) error {
 func (p *Protocol) State(version uint32) error {
 	return check(C.atto_protocol_state(p.raw, C.uint32_t(version)), "state")
 }
+
+// OnStart: the first turn is a START turn carrying the spawn init (checked against kind).
+func (p *Protocol) OnStart(kind string) error {
+	k := cstr(kind)
+	defer C.free(unsafe.Pointer(k))
+	if err := check(C.atto_protocol_on_start(p.raw, k), "on_start"); err != nil {
+		return err
+	}
+	p.StartKind = kind
+	return nil
+}
+
+// OnStop: Stop runs a final STOP turn whose sends are committed.
+func (p *Protocol) OnStop() error { return check(C.atto_protocol_on_stop(p.raw), "on_stop") }
 
 func (p *Protocol) Field(name, kind string, offset uint32) error {
 	n, k := cstr(name), cstr(kind)
@@ -209,6 +358,11 @@ type Turn struct {
 }
 
 func (t *Turn) IsMigration() bool { return t.Kind == 1 }
+func (t *Turn) IsStart() bool     { return t.Kind == 2 }
+func (t *Turn) IsStop() bool      { return t.Kind == 3 }
+
+// Value decodes a "value"-kind payload.
+func (t *Turn) Value() (any, error) { return DecodeValue(t.Payload) }
 
 func (t *Turn) Send(to ActorID, ty string, payload []byte) error {
 	c := cstr(ty)
@@ -218,7 +372,14 @@ func (t *Turn) Send(to ActorID, ty string, payload []byte) error {
 	return check(C.atto_turn_send(t.s, t.t, C.atto_actor_id(to), c, b, n), "turn_send "+ty)
 }
 
-func (t *Turn) Reply(ty string, payload []byte) error { return t.Send(t.Sender, ty, payload) }
+// Reply answers an ask (at most once), or sends back to the sender for ordinary mail.
+func (t *Turn) Reply(ty string, payload []byte) error {
+	c := cstr(ty)
+	defer C.free(unsafe.Pointer(c))
+	b, n := cbytes(payload)
+	defer C.free(unsafe.Pointer(b))
+	return check(C.atto_turn_reply(t.s, t.t, c, b, n), "turn_reply "+ty)
+}
 
 func (t *Turn) off(f string) (C.uint32_t, error) {
 	o, ok := t.proto.fields[f]
@@ -361,11 +522,18 @@ func (rt *Runtime) Close() {
 }
 
 func (rt *Runtime) Spawn(name string, p *Protocol, h Handler, maxHeap uint64) (ActorID, error) {
+	return rt.SpawnWithInit(name, p, h, maxHeap, nil)
+}
+
+// SpawnWithInit: init is the START payload when the protocol declares OnStart.
+func (rt *Runtime) SpawnWithInit(name string, p *Protocol, h Handler, maxHeap uint64, init []byte) (ActorID, error) {
 	n, l := cstr(name), cstr("go")
 	defer C.free(unsafe.Pointer(n))
 	defer C.free(unsafe.Pointer(l))
+	ib, in := cbytes(init)
+	defer C.free(unsafe.Pointer(ib))
 	var id C.atto_actor_id
-	if err := check(C.atto_actor_spawn(rt.s, n, l, p.raw, C.uint64_t(maxHeap), 0, &id), "spawn "+name); err != nil {
+	if err := check(C.atto_actor_spawn(rt.s, n, l, p.raw, ib, in, C.uint64_t(maxHeap), 0, &id), "spawn "+name); err != nil {
 		return 0, err
 	}
 	rt.mu.Lock()
@@ -393,6 +561,80 @@ func (rt *Runtime) Send(to ActorID, ty string, payload []byte) error {
 	b, n := cbytes(payload)
 	defer C.free(unsafe.Pointer(b))
 	return check(C.atto_send(rt.s, C.atto_actor_id(to), c, b, n), "send "+ty)
+}
+
+// Ask is a one-shot reply ticket, settled exactly once by the core.
+type Ask struct {
+	rt *Runtime
+	ID uint64
+}
+
+// Reply is a settled ask's answer.
+type Reply struct {
+	Type    string
+	Payload []byte
+}
+
+func (rt *Runtime) Ask(to ActorID, ty string, payload []byte) (*Ask, error) {
+	c := cstr(ty)
+	defer C.free(unsafe.Pointer(c))
+	b, n := cbytes(payload)
+	defer C.free(unsafe.Pointer(b))
+	var k C.atto_ask_id
+	if err := check(C.atto_ask(rt.s, C.atto_actor_id(to), c, b, n, &k), "ask "+ty); err != nil {
+		return nil, err
+	}
+	return &Ask{rt, uint64(k)}, nil
+}
+
+// Poll returns (nil, nil) while pending, the reply once answered, or an *Error with the outcome.
+func (a *Ask) Poll() (*Reply, error) {
+	var outcome C.int32_t
+	var tl, pl C.uint32_t
+	st := C.atto_ask_poll(a.rt.s, C.atto_ask_id(a.ID), &outcome, nil, 0, &tl, nil, 0, &pl)
+	if st == Idle {
+		return nil, nil
+	}
+	if st == Buffer {
+		tb := (*C.char)(C.malloc(C.size_t(tl + 1)))
+		defer C.free(unsafe.Pointer(tb))
+		pb := (*C.uint8_t)(C.malloc(C.size_t(pl + 1)))
+		defer C.free(unsafe.Pointer(pb))
+		if err := check(C.atto_ask_poll(a.rt.s, C.atto_ask_id(a.ID), &outcome, tb, tl+1, &tl, pb, pl, &pl), "ask_poll"); err != nil {
+			return nil, err
+		}
+		return &Reply{C.GoStringN(tb, C.int(tl)), C.GoBytes(unsafe.Pointer(pb), C.int(pl))}, nil
+	}
+	if err := check(st, "ask_poll"); err != nil {
+		return nil, err
+	}
+	if err := check(C.atto_status(outcome), "ask"); err != nil {
+		return nil, err
+	}
+	return &Reply{}, nil // settled OK without a reply body: never "pending" again
+}
+
+func (a *Ask) Cancel() error { return check(C.atto_ask_cancel(a.rt.s, C.atto_ask_id(a.ID)), "ask_cancel") }
+
+// Call asks, then runs turns on this goroutine until the ask settles.
+func (rt *Runtime) Call(to ActorID, ty string, payload []byte) (*Reply, error) {
+	a, err := rt.Ask(to, ty, payload)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		r, err := a.Poll()
+		if r != nil || err != nil {
+			return r, err
+		}
+		ran, err := rt.RunOnce()
+		if err != nil {
+			return nil, err
+		}
+		if !ran {
+			return nil, &Error{State, "call: idle before the ask settled"}
+		}
+	}
 }
 
 func (rt *Runtime) Stop(id ActorID) error {

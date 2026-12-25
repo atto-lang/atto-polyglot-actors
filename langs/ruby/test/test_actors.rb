@@ -124,4 +124,35 @@ class AttoActorsTest < Minitest::Test
     assert_includes j, '"substrate":"cruby"'
     assert_includes j, '"guest_language":"ruby"'
   end
+
+  # ---- merged from PR #1: echo over request/reply with structured values, lifecycle ----
+
+  def test_echo_call_with_structured_values
+    proto = A::Protocol.new(receives: { "Echo" => "value", "Ignore" => "unit" }, sends: { "Echoed" => "value" })
+    e = @rt.spawn("echo", proto) { |t| t.reply("Echoed", { "echoed" => t.value }) if t.type == "Echo" }
+    msg = { "z" => [1, 2.5, "three", nil, true, "\x00\xff".b], "a" => A::ActorRef.new(e), "nested" => { "k" => {} } }
+    type, got = @rt.call(e, "Echo", msg)
+    assert_equal "Echoed", type
+    assert_equal({ "echoed" => msg }, got)
+    assert_equal A::Value.encode({ "b" => 1, "a" => 2 }), A::Value.encode({ "a" => 2, "b" => 1 })
+    assert_status(:ATTO_E_NO_REPLY) { @rt.call(e, "Ignore") }
+    assert_status(:ATTO_E_PAYLOAD) { @rt.send_raw(e, "Echo", "\x07\x02\x00\x00\x00".b) }
+  end
+
+  def test_lifecycle_start_and_stop
+    p = A::Protocol.new(receives: { "Get" => "unit" }, sends: { "Value" => "i64", "Bye" => "i64" },
+                        fields: { "n" => ["i64", 0] }, on_start: "i64", on_stop: true)
+    a = @rt.spawn("life", p, init: 7) do |t|
+      if t.start? then t.set_i64("n", t.value)
+      elsif t.stop? then t.send_to(A::HOST, "Bye", t.get_i64("n"))
+      else t.reply("Value", t.get_i64("n"))
+      end
+    end
+    assert_equal ["Value", 7], @rt.call(a, "Get")
+    @rt.stop(a)
+    @rt.run
+    sender, type, payload = @rt.recv
+    assert_equal [a, "Bye", 7], [sender, type, A.decode("i64", payload)]
+    assert_equal A::STOPPED, @rt.state(a)
+  end
 end

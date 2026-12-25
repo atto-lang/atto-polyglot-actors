@@ -14,7 +14,7 @@ module AttoActors
     -3 => :ATTO_E_NO_SUCH_ACTOR, -4 => :ATTO_E_STALE, -5 => :ATTO_E_NOT_IN_TURN,
     -6 => :ATTO_E_PROTOCOL, -7 => :ATTO_E_PAYLOAD, -8 => :ATTO_E_BUDGET, -9 => :ATTO_E_ADMISSION,
     -10 => :ATTO_E_BOUNDS, -11 => :ATTO_E_MAILBOX_FULL, -12 => :ATTO_E_BUFFER, -13 => :ATTO_E_TICKET,
-    -14 => :ATTO_E_STATE, -15 => :ATTO_E_GUEST_FAULT, -16 => :ATTO_E_NO_MEMORY
+    -14 => :ATTO_E_STATE, -15 => :ATTO_E_GUEST_FAULT, -16 => :ATTO_E_NO_MEMORY, -17 => :ATTO_E_NO_REPLY
   }.freeze
   S = STATUS.invert.freeze
   HOST = 0
@@ -54,7 +54,14 @@ module AttoActors
       atto_protocol_sends: [[P, P, P], I32],
       atto_protocol_state: [[P, U32], I32],
       atto_protocol_field: [[P, P, P, U32], I32],
-      atto_actor_spawn: [[P, P, P, P, U64, U32, P], I32],
+      atto_actor_spawn: [[P, P, P, P, P, U32, U64, U32, P], I32],
+      atto_protocol_on_start: [[P, P], I32],
+      atto_protocol_on_stop: [[P], I32],
+      atto_value_validate: [[P, U32], I32],
+      atto_ask: [[P, U64, P, P, U32, P], I32],
+      atto_ask_poll: [[P, U64, P, P, U32, P, P, U32, P], I32],
+      atto_ask_cancel: [[P, U64], I32],
+      atto_turn_reply: [[P, U64, P, P, U32], I32],
       atto_actor_stop: [[P, U64], I32],
       atto_actor_state: [[P, U64, P], I32],
       atto_actor_upgrade: [[P, U64, P], I32],
@@ -113,6 +120,82 @@ module AttoActors
     end
   end
 
+  # Structured values ("value" kind; canonical encoding in actor.h).
+  # Ruby mapping: nil, true/false, Integer <-> i64, Float <-> f64, String (UTF-8) <-> str,
+  # String (BINARY) <-> bytes, Array <-> list, Hash (string keys) <-> map, ActorRef <-> actor.
+  ActorRef = Struct.new(:id)
+
+  module Value
+    module_function
+
+    def encode(v, out = "".b)
+      case v
+      when nil then out << "\x00".b
+      when true then out << "\x01\x01".b
+      when false then out << "\x01\x00".b
+      when ActorRef then out << "\x08".b << [v.id].pack("Q<")
+      when Integer
+        raise RangeError, "#{v} does not fit i64" unless v.between?(-2**63, 2**63 - 1)
+        out << "\x02".b << [v].pack("q<")
+      when Float then out << "\x03".b << [v].pack("E")
+      when String
+        if v.encoding == Encoding::BINARY then out << "\x05".b << [v.bytesize].pack("L<") << v
+        else
+          b = v.encode("UTF-8").b
+          out << "\x04".b << [b.bytesize].pack("L<") << b
+        end
+      when Symbol then encode(v.to_s, out)
+      when Array
+        out << "\x06".b << [v.size].pack("L<")
+        v.each { |x| encode(x, out) }
+      when Hash
+        pairs = v.map { |k, x| [k.to_s.encode("UTF-8").b, x] }.sort_by(&:first)
+        out << "\x07".b << [pairs.size].pack("L<")
+        pairs.each { |k, x| (out << [k.bytesize].pack("L<") << k) && encode(x, out) }
+      else raise TypeError, "cannot encode #{v.class} as an atto value"
+      end
+      out
+    end
+
+    def decode(bytes)
+      b = bytes.b
+      d = Native.bytes(b)
+      Native.check(Native.call(:atto_value_validate, d, d ? d.bytesize : 0), "value") # the core validates
+      pos = 0
+      read = lambda do
+        tag = b.getbyte(pos)
+        pos += 1
+        case tag
+        when 0 then nil
+        when 1 then (pos += 1) && b.getbyte(pos - 1) == 1
+        when 2, 3, 8
+          raw = b.byteslice(pos, 8)
+          pos += 8
+          { 2 => -> { raw.unpack1("q<") }, 3 => -> { raw.unpack1("E") }, 8 => -> { ActorRef.new(raw.unpack1("Q<")) } }[tag].call
+        else
+          n = b.byteslice(pos, 4).unpack1("L<")
+          pos += 4
+          case tag
+          when 4, 5
+            raw = b.byteslice(pos, n)
+            pos += n
+            tag == 4 ? raw.force_encoding("UTF-8") : raw
+          when 6 then Array.new(n) { read.call }
+          else
+            n.times.each_with_object({}) do |_, h|
+              kl = b.byteslice(pos, 4).unpack1("L<")
+              pos += 4
+              k = b.byteslice(pos, kl).force_encoding("UTF-8")
+              pos += kl
+              h[k] = read.call
+            end
+          end
+        end
+      end
+      read.call
+    end
+  end
+
   # Canonical scalar codecs (ffi-boundary v1).
   CODEC = {
     "unit" => [->(_ = nil) { "".b }, ->(_) { nil }],
@@ -120,7 +203,8 @@ module AttoActors
     "i64" => [->(v) { [v].pack("q<") }, ->(b) { b.unpack1("q<") }],
     "f64" => [->(v) { [v].pack("E") }, ->(b) { b.unpack1("E") }],
     "utf8" => [->(v) { v.to_s.encode("UTF-8").b }, ->(b) { b.dup.force_encoding("UTF-8") }],
-    "bytes" => [->(v) { v.to_s.b }, ->(b) { b }]
+    "bytes" => [->(v) { v.to_s.b }, ->(b) { b }],
+    "value" => [->(v) { Value.encode(v) }, ->(b) { Value.decode(b) }]
   }.freeze
 
   # Undeclared types pass raw bytes through so the core is what rejects them.
@@ -133,9 +217,9 @@ module AttoActors
   end
 
   class Protocol
-    attr_reader :ptr, :receives_kinds, :sends_kinds, :fields
+    attr_reader :ptr, :receives_kinds, :sends_kinds, :fields, :start_kind
 
-    def initialize(receives: {}, sends: {}, state_version: 1, fields: {})
+    def initialize(receives: {}, sends: {}, state_version: 1, fields: {}, on_start: nil, on_stop: false)
       c = Native.cell
       Native.check(Native.call(:atto_protocol_create, c), "protocol_create")
       @ptr = Fiddle::Pointer.new(Native.u64(c))
@@ -145,6 +229,21 @@ module AttoActors
       sends.each { |t, k| send_type(t.to_s, k.to_s) }
       Native.check(Native.call(:atto_protocol_state, @ptr, state_version), "state")
       fields.each { |n, (k, off)| field(n.to_s, k.to_s, off) }
+      start(on_start.to_s) if on_start
+      stop_turn if on_stop
+    end
+
+    # First turn is a START turn carrying the spawn init (checked against kind).
+    def start(kind)
+      Native.check(Native.call(:atto_protocol_on_start, @ptr, kind), "on_start")
+      @start_kind = kind
+      self
+    end
+
+    # stop runs a final STOP turn whose sends are committed.
+    def stop_turn
+      Native.check(Native.call(:atto_protocol_on_stop, @ptr), "on_stop")
+      self
     end
 
     def self.release(addr)
@@ -194,8 +293,17 @@ module AttoActors
       @kind == 1
     end
 
+    def start?
+      @kind == 2
+    end
+
+    def stop?
+      @kind == 3
+    end
+
     def value
-      AttoActors.decode(migration? ? "i64" : @protocol.receives_kinds.fetch(@type), @payload)
+      kind = [nil, "i64", @protocol.start_kind, "unit"][@kind] || @protocol.receives_kinds.fetch(@type)
+      AttoActors.decode(kind, @payload)
     end
 
     def send_to(to, type, value = nil)
@@ -203,8 +311,10 @@ module AttoActors
       Native.check(Native.call(:atto_turn_send, @s, @t, to, type, data, data ? data.bytesize : 0), "turn_send #{type}")
     end
 
+    # Answers an ask (at most once), or sends back to the sender for ordinary mail.
     def reply(type, value = nil)
-      send_to(@sender, type, value)
+      data = Native.bytes(AttoActors.encode(@protocol.sends_kinds[type], value))
+      Native.check(Native.call(:atto_turn_reply, @s, @t, type, data, data ? data.bytesize : 0), "turn_reply #{type}")
     end
 
     def get_i64(where)
@@ -284,6 +394,37 @@ module AttoActors
     end
   end
 
+  class Ask
+    attr_reader :id
+
+    def initialize(rt, id, actor)
+      @rt, @id, @actor = rt, id, actor
+    end
+
+    # nil while pending; [type, value] once replied; raises AttoError otherwise.
+    def poll
+      s = @rt.sys
+      o, tl, pl = Native.cell, Native.cell, Native.cell
+      st = Native.call(:atto_ask_poll, s, @id, o, nil, 0, tl, nil, 0, pl)
+      return nil if st == S[:ATTO_IDLE]
+      if st == S[:ATTO_E_BUFFER]
+        tb, pb = Native.cell(Native.u32(tl) + 1), Native.cell([Native.u32(pl), 1].max)
+        Native.check(Native.call(:atto_ask_poll, s, @id, o, tb, Native.u32(tl) + 1, tl, pb, Native.u32(pl), pl), "ask_poll")
+        type = tb[0, Native.u32(tl)]
+        proto = @rt.protocol_of(@actor)
+        kind = (proto && proto.sends_kinds[type]) || "bytes"
+        return [type, AttoActors.decode(kind, pb[0, Native.u32(pl)])]
+      end
+      Native.check(st, "ask_poll")
+      Native.check(Native.i32(o), "ask")
+      [nil, nil]
+    end
+
+    def cancel
+      Native.check(Native.call(:atto_ask_cancel, @rt.sys, @id), "ask_cancel")
+    end
+  end
+
   class Runtime
     attr_reader :sys
 
@@ -304,9 +445,11 @@ module AttoActors
       @protocols[id]
     end
 
-    def spawn(name, protocol, max_heap: 64 << 10, mailbox: 0, &handler)
+    def spawn(name, protocol, max_heap: 64 << 10, mailbox: 0, init: nil, &handler)
       c = Native.cell
-      Native.check(Native.call(:atto_actor_spawn, @sys, name, "ruby", protocol.ptr, max_heap, mailbox, c), "spawn #{name}")
+      i = protocol.start_kind ? Native.bytes(AttoActors.encode(protocol.start_kind, init)) : nil
+      Native.check(Native.call(:atto_actor_spawn, @sys, name, "ruby", protocol.ptr, i, i ? i.bytesize : 0,
+                               max_heap, mailbox, c), "spawn #{name}")
       id = Native.u64(c)
       @handlers[id], @protocols[id] = handler, protocol
       id
@@ -321,6 +464,26 @@ module AttoActors
     def send_msg(to, type, value = nil)
       p = @protocols[to]
       send_raw(to, type, AttoActors.encode(p && p.receives_kinds[type], value))
+    end
+
+    # Request with a one-shot reply ticket; see #call for the blocking form.
+    def ask(to, type, value = nil)
+      p = @protocols[to]
+      d = Native.bytes(AttoActors.encode(p && p.receives_kinds[type], value))
+      c = Native.cell
+      Native.check(Native.call(:atto_ask, @sys, to, type, d, d ? d.bytesize : 0, c), "ask #{type}")
+      Ask.new(self, Native.u64(c), to)
+    end
+
+    # ask, then run turns on this thread until it settles. Returns [type, value];
+    # raises AttoError with the outcome (ATTO_E_NO_REPLY, ATTO_E_GUEST_FAULT, ...) otherwise.
+    def call(to, type, value = nil)
+      a = ask(to, type, value)
+      loop do
+        r = a.poll
+        return r if r
+        raise AttoError.new(S[:ATTO_E_STATE], "call: idle before the ask settled") unless run_once
+      end
     end
 
     def send_raw(to, type, bytes)
