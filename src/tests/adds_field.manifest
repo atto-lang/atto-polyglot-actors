@@ -1,0 +1,7 @@
+atto.actor.state-manifest.v1
+actor Counter 0 13884b6cfd702866 2
+protocol atto.actor.protocol.v1|Counter|on_message(int)->void
+control atto.actor.control.v1|parent=runtime-root|child=Counter|emits=ready,stopped,panic|accepts=init,stop|restart=new-incarnation
+field total int mut const 0
+field seen int mut const 5
+end

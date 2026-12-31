@@ -24,11 +24,11 @@ for l in $LANGS; do
   case $l in
     python) run python python3 'python3 -m unittest discover -s tests -v' ;;
     nodejs) run nodejs node './build.sh && node --test test/*.test.js' ;;
-    ruby)   run ruby ruby 'ruby test/test_actors.rb' ;;
+    ruby)   run ruby ruby 'ruby test/test_actors.rb && ruby test/test_native_images.rb' ;;
     java)   run java javac './test.sh' ;;
     rust)   run rust cargo 'cargo test --quiet' ;;
     dotnet) run dotnet dotnet 'dotnet run --project Atto.Actors.Tests' ;;
-    php)    run php php 'php -d ffi.enable=1 tests/conformance.php' ;;
+    php)    run php php 'php -d ffi.enable=1 tests/conformance.php && php -d ffi.enable=1 tests/native_images.php' ;;
     erlang) run erlang erl 'make test' ;;
     go)     run go go 'go test -v ./...' ;;
     *) echo "unknown language: $l"; fail="$fail $l" ;;

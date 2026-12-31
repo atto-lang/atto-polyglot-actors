@@ -5,7 +5,8 @@
          actor_spawn/6, actor_stop/2, protocol_on_start/2, protocol_on_stop/1, value_validate/1,
          ask/4, ask_poll/2, ask_cancel/2, turn_reply/4, actor_state/2, actor_upgrade/3, actor_abi_json/2,
          send/4, next_turn/1, turn_open/2, turn_send/5, turn_end/3, host_recv/1, next_control/1,
-         heap_get/4, heap_set/5, turn_ticket/2, wake/4, ticket_cancel/2]).
+         heap_get/4, heap_set/5, turn_ticket/2, wake/4, ticket_cancel/2,
+         native_image_load/3, native_image_describe/2, native_spawn/7, native_publish/3, native_run_turn/2]).
 -on_load(init/0).
 
 init() ->
@@ -52,3 +53,8 @@ heap_set(_, _, _, _, _) -> ?NIF.
 turn_ticket(_, _) -> ?NIF.
 wake(_, _, _, _) -> ?NIF.
 ticket_cancel(_, _) -> ?NIF.
+native_image_load(_, _, _) -> ?NIF.
+native_image_describe(_, _) -> ?NIF.
+native_spawn(_, _, _, _, _, _, _) -> ?NIF.
+native_publish(_, _, _) -> ?NIF.
+native_run_turn(_, _) -> ?NIF.

@@ -5,8 +5,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include "atto/actor.h"
+#ifndef _WIN32
+#  define NATIVE_IMAGES 1
+#  include "atto/native_image.h"
+#else
+typedef void atto_native_host;
+#endif
 
-typedef struct { atto_system *s; } sys_box;
+/* native: runs compiled Atto actors in s. Always destroyed before s. */
+typedef struct { atto_system *s; atto_native_host *native; } sys_box;
 typedef struct { atto_protocol *p; } proto_box;
 
 #define ARGS(n) size_t argc = n; napi_value argv[n]; napi_get_cb_info(env, info, &argc, argv, NULL, NULL)
@@ -48,7 +55,15 @@ static napi_value buffer(napi_env env, const uint8_t *d, uint32_t n) {
 static atto_system *SYS(napi_env env, napi_value v) { sys_box *b = NULL; napi_get_value_external(env, v, (void **)&b); return b ? b->s : NULL; }
 static atto_protocol *PROTO(napi_env env, napi_value v) { proto_box *b = NULL; napi_get_value_external(env, v, (void **)&b); return b ? b->p : NULL; }
 
-static void sys_finalize(napi_env env, void *data, void *hint) { (void)env; (void)hint; sys_box *b = data; atto_system_destroy(b->s); free(b); }
+static void sys_close(sys_box *b) {
+#ifdef NATIVE_IMAGES
+    atto_native_host_destroy(b->native);
+#endif
+    b->native = NULL;
+    atto_system_destroy(b->s);
+    b->s = NULL;
+}
+static void sys_finalize(napi_env env, void *data, void *hint) { (void)env; (void)hint; sys_close(data); free(data); }
 static void proto_finalize(napi_env env, void *data, void *hint) { (void)env; (void)hint; proto_box *b = data; atto_protocol_destroy(b->p); free(b); }
 
 static napi_value f_abi_version(napi_env env, napi_callback_info info) { (void)info; napi_value r; napi_create_uint32(env, atto_abi_version(), &r); return r; }
@@ -62,7 +77,7 @@ static napi_value f_system_create(napi_env env, napi_callback_info info) {
     napi_value out[2] = {num(env, st), NULL};
     napi_get_null(env, &out[1]);
     if (st == ATTO_OK) {
-        sys_box *b = malloc(sizeof *b); b->s = s;
+        sys_box *b = calloc(1, sizeof *b); b->s = s;
         napi_create_external(env, b, sys_finalize, NULL, &out[1]);
     }
     return tuple(env, out, 2);
@@ -70,7 +85,7 @@ static napi_value f_system_create(napi_env env, napi_callback_info info) {
 static napi_value f_system_destroy(napi_env env, napi_callback_info info) {
     ARGS(1);
     sys_box *b = NULL; napi_get_value_external(env, argv[0], (void **)&b);
-    if (b) { atto_system_destroy(b->s); b->s = NULL; }
+    if (b) sys_close(b);
     return NULL;
 }
 static napi_value f_system_stats(napi_env env, napi_callback_info info) {
@@ -315,6 +330,51 @@ static napi_value f_ticket_cancel(napi_env env, napi_callback_info info) {
     ARGS(2); return num(env, atto_ticket_cancel(SYS(env, argv[0]), get_big(env, argv[1])));
 }
 
+#ifdef NATIVE_IMAGES
+static void image_finalize(napi_env env, void *data, void *hint) { (void)env; (void)hint; atto_native_image_release(data); }
+static atto_native_image *IMAGE(napi_env env, napi_value v) { void *p = NULL; napi_get_value_external(env, v, &p); return p; }
+
+/* (path, sha256 | undefined, actorType) -> [status, image] */
+static napi_value f_native_image_load(napi_env env, napi_callback_info info) {
+    ARGS(3);
+    char *path = get_str(env, argv[0]), *type = get_str(env, argv[2]);
+    uint8_t *digest; uint32_t n; get_bytes(env, argv[1], &digest, &n);
+    atto_native_image *image = NULL;
+    atto_status st = digest && n != 32 ? ATTO_E_INVALID_ARG : atto_native_image_load(path, digest, type, &image);
+    free(path); free(type);
+    napi_value out[2] = {num(env, st), NULL};
+    napi_get_null(env, &out[1]);
+    if (st == ATTO_OK) napi_create_external(env, image, image_finalize, NULL, &out[1]);
+    return tuple(env, out, 2);
+}
+static napi_value f_native_image_describe(napi_env env, napi_callback_info info) {
+    ARGS(2); uint8_t *d; uint32_t n; get_bytes(env, argv[1], &d, &n);
+    return num(env, atto_native_image_describe(IMAGE(env, argv[0]), (const char *)d, n));
+}
+/* (sys, image, name, message, reply | null, maxHeap, mailbox) -> [status, id] */
+static napi_value f_native_spawn(napi_env env, napi_callback_info info) {
+    ARGS(7);
+    sys_box *b = NULL; napi_get_value_external(env, argv[0], (void **)&b);
+    char *name = get_str(env, argv[2]), *message = get_str(env, argv[3]), *reply = get_str(env, argv[4]);
+    const atto_native_options o = {.size = sizeof o, .mailbox_capacity = get_u32(env, argv[6]),
+                                   .max_heap_bytes = get_big(env, argv[5]), .message_type = message, .reply_type = reply};
+    atto_actor_id id = 0;
+    atto_status st = !b || !b->s ? ATTO_E_INVALID_ARG : b->native ? ATTO_OK : atto_native_host_create(b->s, &b->native);
+    if (st == ATTO_OK) st = atto_native_spawn(b->native, IMAGE(env, argv[1]), name, &o, &id);
+    free(name); free(message); free(reply);
+    napi_value out[2] = {num(env, st), big(env, id)};
+    return tuple(env, out, 2);
+}
+static napi_value f_native_publish(napi_env env, napi_callback_info info) {
+    ARGS(3); sys_box *b = NULL; napi_get_value_external(env, argv[0], (void **)&b);
+    return num(env, atto_native_publish(b ? b->native : NULL, get_big(env, argv[1]), IMAGE(env, argv[2])));
+}
+static napi_value f_native_run_turn(napi_env env, napi_callback_info info) {
+    ARGS(2); sys_box *b = NULL; napi_get_value_external(env, argv[0], (void **)&b);
+    return num(env, atto_native_run_turn(b ? b->native : NULL, get_big(env, argv[1])));
+}
+#endif
+
 #define EXPORT(name, fn) { name, 0, fn, 0, 0, 0, napi_default, 0 }
 static napi_value init(napi_env env, napi_value exports) {
     napi_property_descriptor d[] = {
@@ -333,6 +393,11 @@ static napi_value init(napi_env env, napi_value exports) {
         EXPORT("protocolOnStart", f_protocol_on_start), EXPORT("protocolOnStop", f_protocol_on_stop),
         EXPORT("valueValidate", f_value_validate), EXPORT("ask", f_ask), EXPORT("askPoll", f_ask_poll),
         EXPORT("askCancel", f_ask_cancel), EXPORT("turnReply", f_turn_reply),
+#ifdef NATIVE_IMAGES
+        EXPORT("nativeImageLoad", f_native_image_load), EXPORT("nativeImageDescribe", f_native_image_describe),
+        EXPORT("nativeSpawn", f_native_spawn), EXPORT("nativePublish", f_native_publish),
+        EXPORT("nativeRunTurn", f_native_run_turn),
+#endif
     };
     napi_define_properties(env, exports, sizeof d / sizeof d[0], d);
     return exports;

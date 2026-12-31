@@ -7,7 +7,7 @@ package atto
 
 /*
 #cgo CFLAGS: -std=c11 -O2 -I${SRCDIR}/../../src/include
-#cgo linux LDFLAGS: -lpthread
+#cgo linux LDFLAGS: -lpthread -ldl
 #include <stdlib.h>
 #include "atto/actor.h"
 */
@@ -500,6 +500,7 @@ type Runtime struct {
 	mu       sync.Mutex
 	actors   map[ActorID]slot
 	previous map[ActorID]slot
+	native   nativeHost // runs compiled actors
 }
 
 func NewRuntime(substrate string, tenantBudget uint64) (*Runtime, error) {
@@ -516,6 +517,7 @@ func AbiVersion() uint32 { return uint32(C.atto_abi_version()) }
 
 func (rt *Runtime) Close() {
 	if rt.s != nil {
+		rt.native.close() // before the system it runs in
 		C.atto_system_destroy(rt.s)
 		rt.s = nil
 	}
@@ -545,6 +547,9 @@ func (rt *Runtime) SpawnWithInit(name string, p *Protocol, h Handler, maxHeap ui
 // Upgrade: h receives the MIGRATE turn first; on failure the core restores the heap
 // and Run restores the previous handler/protocol.
 func (rt *Runtime) Upgrade(id ActorID, p *Protocol, h Handler) error {
+	if rt.isNative(id) {
+		return &Error{State, "upgrade: use Publish for a native actor"}
+	}
 	if err := check(C.atto_actor_upgrade(rt.s, C.atto_actor_id(id), p.raw), "upgrade"); err != nil {
 		return err
 	}
@@ -695,6 +700,9 @@ func (rt *Runtime) RunOnce() (bool, error) {
 	}
 	if err := check(st, "next_turn"); err != nil {
 		return false, err
+	}
+	if ran, err := rt.runNative(uint64(t)); ran {
+		return true, err
 	}
 	turn, err := rt.open(t)
 	outcome := C.atto_status(GuestFault)

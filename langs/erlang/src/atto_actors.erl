@@ -19,6 +19,7 @@
          value/1, is_migration/1, reply/3, get_i64/2, set_i64/3,
          get_f64/2, set_f64/3, get_bool/2, set_bool/3, ticket/1, wake/3, ticket_cancel/1]).
 -export([status/1]).
+-export([load_image/2, load_image/3, spawn_native/3, spawn_native/4, publish/3]).
 
 -define(ABI_MAJOR, 1).
 -define(OK, 0).
@@ -143,9 +144,63 @@ spawn(Rt = #{sys := S, actors := A}, Name, Proto = #{ptr := P}, Handler, MaxHeap
 
 %% Hot upgrade: Handler gets the MIGRATE turn first; on failure the core restores
 %% the heap and run_once/1 restores the previous handler/protocol.
+upgrade(#{actors := A}, Id, _, _) when element(1, map_get(Id, A)) =:= native ->
+    erlang:error({atto, state, {upgrade, use_publish}});
 upgrade(Rt = #{sys := S, actors := A, previous := Pv}, Id, Proto = #{ptr := P}, Handler) ->
     check(atto_actors_nif:actor_upgrade(S, Id, P), upgrade),
     Rt#{actors := A#{Id => {Handler, Proto}}, previous := Pv#{Id => maps:get(Id, A)}}.
+
+%% ---- compiled Atto actors ----------------------------------------------------------
+
+%% One actor compiled by atto-source.llvm or atto-source.cranelift and linked with
+%% native_image_stub.c. Options: sha256 (hex or 32 bytes) refuses any other file before
+%% its code runs; manifest is the path of the file the compiler wrote next to the image
+%% and gives the real field names. A file that cannot be read raises {Reason, Path}.
+%% Native code is trusted: a crash in it takes the whole BEAM down.
+load_image(Path, ActorType) -> load_image(Path, ActorType, #{}).
+load_image(Path, ActorType, Opts) ->
+    Digest = digest(iolist_to_binary(maps:get(sha256, Opts, <<>>))),
+    case file:open(Path, [read, raw]) of
+        {ok, F} -> file:close(F);
+        {error, Reason} -> erlang:error({Reason, Path})
+    end,
+    Image = check(atto_actors_nif:native_image_load(unicode:characters_to_binary(Path), Digest, ActorType),
+                  {load_image, Path}),
+    case maps:find(manifest, Opts) of
+        error -> ok;
+        {ok, M} ->
+            case file:read_file(M) of
+                {ok, Text} -> check(atto_actors_nif:native_image_describe(Image, Text), {manifest, M});
+                {error, Why} -> erlang:error({Why, M})
+            end
+    end,
+    Image.
+
+digest(<<>>) -> <<>>;
+digest(B) when byte_size(B) =:= 32 -> B;
+digest(B) when byte_size(B) =:= 64 -> << <<(binary_to_integer(H, 16))>> || <<H:2/binary>> <= B >>;
+digest(_) -> erlang:error(badarg).
+
+%% Run a compiled actor: {Id, Rt}. It takes integer messages of type message and answers
+%% with integers of type reply. Leave reply out if it never sends: a call then raises
+%% no_reply instead of returning a made-up 0. More options: max_heap, mailbox.
+spawn_native(Rt, Name, Image) -> spawn_native(Rt, Name, Image, #{}).
+spawn_native(Rt = #{sys := S, actors := A}, Name, Image, Opts) ->
+    Message = iolist_to_binary(maps:get(message, Opts, <<"Message">>)),
+    Reply = iolist_to_binary(maps:get(reply, Opts, <<>>)),
+    Id = check(atto_actors_nif:native_spawn(S, Image, Name, Message, Reply, maps:get(max_heap, Opts, 64 bsl 10),
+                                            maps:get(mailbox, Opts, 0)), {spawn_native, Name}),
+    Sends = case Reply of <<>> -> #{}; _ -> #{Reply => <<"i64">>} end,
+    {Id, Rt#{actors := A#{Id => {native, #{receives => #{Message => <<"i64">>}, sends => Sends}}}}}.
+
+%% Give a live compiled actor new code between two of its turns. State, mailbox and id
+%% stay. Raises state if no rule can convert its state, or while an earlier migration
+%% still waits. A failed migration keeps the old state and code.
+publish(#{sys := S, actors := A}, Id, Image) ->
+    case A of
+        #{Id := {native, _}} -> check(atto_actors_nif:native_publish(S, Id, Image), publish);
+        _ -> erlang:error({atto, no_such_actor, {publish, not_native}})
+    end.
 
 send(#{sys := S, actors := A}, To, Type, Value) ->
     Kind = case maps:find(To, A) of
@@ -202,24 +257,28 @@ state(#{sys := S}, Id) ->
     case check(atto_actors_nif:actor_state(S, Id), state) of 1 -> running; 2 -> failed; 3 -> stopped end.
 
 %% Returns {true, Rt} after running one turn, {false, Rt} when idle.
-run_once(Rt = #{sys := S, actors := A, previous := Pv}) ->
+run_once(Rt = #{sys := S, actors := A}) ->
     case atto_actors_nif:next_turn(S) of
         idle -> {false, Rt};
         {error, _} = E -> check(E, next_turn);
         {ok, T} ->
             {ok, Self, Sender, Kind, Type, Payload} = atto_actors_nif:turn_open(S, T),
-            {Handler, Proto} = maps:get(Self, A),
-            Turn = #{sys => S, t => T, self => Self, sender => Sender, kind => Kind,
-                     type => Type, payload => Payload, protocol => Proto},
-            Outcome = try Handler(Turn), ?OK catch _:_ -> ?GUEST_FAULT end,
-            check(atto_actors_nif:turn_end(S, T, Outcome), turn_end),
-            Rt1 = case {Kind, maps:take(Self, Pv)} of
-                      {1, {Prev, Pv1}} when Outcome =/= ?OK -> Rt#{actors := A#{Self => Prev}, previous := Pv1};
-                      {1, {_, Pv1}} -> Rt#{previous := Pv1};
-                      _ -> Rt
-                  end,
-            {true, Rt1}
+            run_turn(maps:get(Self, A), Rt, #{sys => S, t => T, self => Self, sender => Sender, kind => Kind,
+                     type => Type, payload => Payload})
     end.
+
+run_turn({native, _}, Rt, #{sys := S, t := T}) ->
+    check(atto_actors_nif:native_run_turn(S, T), native_run_turn),
+    {true, Rt};
+run_turn({Handler, Proto}, Rt = #{actors := A, previous := Pv}, Turn = #{sys := S, t := T, self := Self, kind := Kind}) ->
+    Outcome = try Handler(Turn#{protocol => Proto}), ?OK catch _:_ -> ?GUEST_FAULT end,
+    check(atto_actors_nif:turn_end(S, T, Outcome), turn_end),
+    Rt1 = case {Kind, maps:take(Self, Pv)} of
+              {1, {Prev, Pv1}} when Outcome =/= ?OK -> Rt#{actors := A#{Self => Prev}, previous := Pv1};
+              {1, {_, Pv1}} -> Rt#{previous := Pv1};
+              _ -> Rt
+          end,
+    {true, Rt1}.
 
 %% Runs until idle: {TurnsRun, Rt}.
 run(Rt) -> run(Rt, 0).

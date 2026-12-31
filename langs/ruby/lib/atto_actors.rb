@@ -88,7 +88,24 @@ module AttoActors
       atto_ticket_cancel: [[P, U64], I32]
     }.freeze
 
-    FNS = SIGS.to_h { |name, (args, ret)| [name, Fiddle::Function.new(LIB[name.to_s], args, ret)] }
+    # Compiled Atto actors (atto/native_image.h). POSIX only, so a library may lack them.
+    IMAGE_SIGS = {
+      atto_native_image_load: [[P, P, P, P], I32],
+      atto_native_image_release: [[P], VOID],
+      atto_native_image_describe: [[P, P, U32], I32],
+      atto_native_host_create: [[P, P], I32],
+      atto_native_host_destroy: [[P], VOID],
+      atto_native_spawn: [[P, P, P, P, P], I32],
+      atto_native_publish: [[P, U64, P], I32],
+      atto_native_run_turn: [[P, U64], I32]
+    }.freeze
+    IMAGES = begin
+      LIB["atto_native_image_load"] && true
+    rescue Fiddle::DLError
+      false
+    end
+
+    FNS = (IMAGES ? SIGS.merge(IMAGE_SIGS) : SIGS).to_h { |name, (args, ret)| [name, Fiddle::Function.new(LIB[name.to_s], args, ret)] }
 
     def self.call(name, *args)
       FNS.fetch(name).call(*args)
@@ -425,6 +442,40 @@ module AttoActors
     end
   end
 
+  # One actor compiled by atto-source.llvm or atto-source.cranelift and linked with
+  # native_image_stub.c. sha256 (hex or 32 bytes) refuses any other file before its
+  # code runs. manifest is the file the compiler wrote next to the image; it gives
+  # the real field names. Native code is trusted: a crash in it ends this process.
+  class NativeImage
+    attr_reader :ptr, :actor_type
+
+    def initialize(path, actor_type, sha256: nil, manifest: nil)
+      raise NotImplementedError, "this library cannot run native images" unless Native::IMAGES
+
+      digest = sha256 && (sha256.bytesize == 64 ? [sha256].pack("H*") : sha256.b)
+      raise ArgumentError, "sha256 must be 64 hex digits or 32 bytes" if digest && digest.bytesize != 32
+
+      File.open(path, "rb").close # a missing file is Ruby's error to raise
+      c = Native.cell
+      Native.check(Native.call(:atto_native_image_load, path.to_s, digest, actor_type, c), "load_image #{path}")
+      @ptr = Fiddle::Pointer.new(Native.u64(c))
+      @actor_type = actor_type
+      ObjectSpace.define_finalizer(self, self.class.release(@ptr.to_i))
+      return unless manifest
+
+      text = File.binread(manifest)
+      Native.check(Native.call(:atto_native_image_describe, @ptr, text, text.bytesize),
+                   "manifest #{manifest} does not describe #{path}")
+    end
+
+    def self.release(addr)
+      proc { Native.call(:atto_native_image_release, Fiddle::Pointer.new(addr)) }
+    end
+  end
+
+  # What send, ask and call need to know about a compiled actor's messages.
+  NativeKinds = Struct.new(:receives_kinds, :sends_kinds)
+
   class Runtime
     attr_reader :sys
 
@@ -433,10 +484,13 @@ module AttoActors
       Native.check(Native.call(:atto_system_create, ABI_MAJOR, substrate, tenant_budget, c), "system_create")
       @sys = Fiddle::Pointer.new(Native.u64(c))
       @handlers, @protocols, @previous = {}, {}, {}
+      @native = nil # created with the first compiled actor
     end
 
     def close
       return unless @sys
+      Native.call(:atto_native_host_destroy, @native) if @native
+      @native = nil
       Native.call(:atto_system_destroy, @sys)
       @sys = nil
     end
@@ -455,7 +509,41 @@ module AttoActors
       id
     end
 
+    def load_image(path, actor_type, **options)
+      NativeImage.new(path, actor_type, **options)
+    end
+
+    # Run a compiled actor. It takes int messages of type message and answers with
+    # ints of type reply. Leave reply out if it never sends: a call then raises
+    # ATTO_E_NO_REPLY instead of returning a made-up 0.
+    def spawn_native(name, image, message: "Message", reply: nil, max_heap: 64 << 10, mailbox: 0)
+      unless @native
+        c = Native.cell
+        Native.check(Native.call(:atto_native_host_create, @sys, c), "native_host_create")
+        @native = Fiddle::Pointer.new(Native.u64(c))
+      end
+      # struct atto_native_options. The strings must outlive the call.
+      text = [message, reply].map { |s| s && Fiddle::Pointer["#{s}\0"] }
+      options = [40, mailbox, max_heap, *text.map(&:to_i), 0].pack("L2Q4")
+      c = Native.cell
+      Native.check(Native.call(:atto_native_spawn, @native, image.ptr, name, options, c), "spawn_native #{name}")
+      id = Native.u64(c)
+      @protocols[id] = NativeKinds.new({ message => "i64" }, reply ? { reply => "i64" } : {})
+      id
+    end
+
+    # Give a live compiled actor new code between two of its turns. State, mailbox
+    # and id stay. Raises ATTO_E_STATE if no rule can convert its state, or while an
+    # earlier migration still waits. A failed migration keeps the old state and code.
+    def publish(actor, image)
+      raise AttoError.new(S[:ATTO_E_NO_SUCH_ACTOR], "publish: not a native actor") unless native?(actor)
+
+      Native.check(Native.call(:atto_native_publish, @native, actor, image.ptr), "publish")
+    end
+
     def upgrade(actor, protocol, &handler)
+      raise AttoError.new(S[:ATTO_E_STATE], "upgrade: use publish for a native actor") if native?(actor)
+
       Native.check(Native.call(:atto_actor_upgrade, @sys, actor, protocol.ptr), "upgrade")
       @previous[actor] = [@handlers[actor], @protocols[actor]]
       @handlers[actor], @protocols[actor] = handler, protocol
@@ -507,6 +595,13 @@ module AttoActors
       return false if st == S[:ATTO_IDLE]
       Native.check(st, "next_turn")
       t = Native.u64(c)
+      if @native
+        st = Native.call(:atto_native_run_turn, @native, t)
+        unless st == S[:ATTO_E_NO_SUCH_ACTOR] # that one means the actor is ours
+          Native.check(st, "native_run_turn")
+          return true
+        end
+      end
       outcome, actor, migrating = 0, nil, false
       begin
         turn = Turn.new(self, t)
@@ -560,6 +655,12 @@ module AttoActors
       b = Native.cell(Native.u32(n) + 1)
       Native.check(Native.call(:atto_actor_abi_json, @sys, actor, b, Native.u32(n) + 1, n), "abi_json")
       b[0, Native.u32(n)].force_encoding("UTF-8")
+    end
+
+    private
+
+    def native?(actor)
+      @protocols[actor].is_a?(NativeKinds)
     end
   end
 end

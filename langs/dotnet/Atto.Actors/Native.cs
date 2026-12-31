@@ -72,4 +72,22 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial int atto_turn_ticket(IntPtr sys, ulong turn, out ulong ticket);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)] internal static partial int atto_wake(IntPtr sys, ulong ticket, string type, byte* payload, uint len);
     [LibraryImport(Lib)] internal static partial int atto_ticket_cancel(IntPtr sys, ulong ticket);
+
+    // Compiled Atto actors (atto/native_image.h). Bound on first use; not in the Windows library.
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeOptions
+    {
+        public uint Size, MailboxCapacity;
+        public ulong MaxHeapBytes;
+        public IntPtr MessageType, ReplyType, FieldNames;
+    }
+
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)] internal static partial int atto_native_image_load(string path, byte* sha256, string actorType, out IntPtr image);
+    [LibraryImport(Lib)] internal static partial void atto_native_image_release(IntPtr image);
+    [LibraryImport(Lib)] internal static partial int atto_native_image_describe(IntPtr image, byte* manifest, uint length);
+    [LibraryImport(Lib)] internal static partial int atto_native_host_create(IntPtr sys, out IntPtr host);
+    [LibraryImport(Lib)] internal static partial void atto_native_host_destroy(IntPtr host);
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)] internal static partial int atto_native_spawn(IntPtr host, IntPtr image, string name, NativeOptions* options, out ulong id);
+    [LibraryImport(Lib)] internal static partial int atto_native_publish(IntPtr host, ulong actor, IntPtr image);
+    [LibraryImport(Lib)] internal static partial int atto_native_run_turn(IntPtr host, ulong turn);
 }

@@ -148,5 +148,66 @@ using (var rt = new Runtime())
     Check(rt.State(a) == Status.Stopped, "stopped");
 }
 
+// ---- compiled Atto actors next to C# actors, using the images `make images` builds ----
+var root = Environment.GetEnvironmentVariable("ATTO_ROOT") ?? Path.GetFullPath("../..");
+var images = Path.Combine(root, "build", "images");
+using (var make = System.Diagnostics.Process.Start("make", ["-s", "-C", root, "images"])) { make.WaitForExit(); Check(make.ExitCode == 0, "make images"); }
+var addsManifest = Path.Combine(images, "adds_field.manifest");
+NativeImage Image(string name, byte[]? sha = null, string? manifest = null) =>
+    new(Path.Combine(images, name + ".image"), "Counter", sha, manifest);
+ulong Compiled(Runtime rt, string? reply = "Total") => rt.SpawnNative("counter", Image("v1"), "Add", reply);
+long Add(Runtime rt, ulong id, long n) => (long)rt.Call(id, "Add", n).Value!;
+
+using (var rt = new Runtime())
+{
+    ulong a = Compiled(rt), b = Compiled(rt);
+    Check(rt.Call(a, "Add", 5L) == new Reply("Total", 5L), "native call");
+    Check(Add(rt, b, 100) == 100, "native isolation");
+    rt.Publish(a, Image("doubles"));
+    Check(Add(rt, a, 5) == 15, "code swap keeps state");
+    Expect(Status.State, () => rt.Publish(a, Image("renames")), "a rename is refused");
+    rt.Publish(a, rt.LoadImage(Path.Combine(images, "adds_field.image"), "Counter", manifest: addsManifest));
+    Check(Add(rt, a, 1) == 16006, "native migration");
+    var abi = rt.AbiJson(a);
+    Check(abi.Contains("\"total\"") && abi.Contains("\"seen\""), "real field names " + abi);
+    Check(rt.Controls().Any(c => c.Kind == Status.ControlUpgraded), "upgraded notice");
+}
+using (var rt = new Runtime())
+{
+    var native = Compiled(rt);
+    var seen = new List<long>();
+    var relay = rt.Spawn("relay", new Protocol().Receives("Go", "i64").Receives("Total", "i64").Sends("Add", "i64"), t =>
+    {
+        if (t.Type == "Go") t.Send(native, "Add", t.Value); else seen.Add((long)t.Value!);
+    });
+    rt.Send(relay, "Go", 20L);
+    rt.Send(relay, "Go", 22L);
+    rt.Run();
+    Check(seen.SequenceEqual([20L, 42L]), "a C# actor talks to a compiled one");
+    Expect(Status.NoSuchActor, () => rt.Publish(relay, Image("v1")), "publish to a C# actor");
+    Expect(Status.State, () => rt.Upgrade(native, new Protocol().State(2), _ => { }), "upgrade a compiled actor");
+}
+using (var rt = new Runtime())
+{
+    ulong a = Compiled(rt), b = Compiled(rt), quiet = Compiled(rt, null);
+    Expect(Status.GuestFault, () => Add(rt, a, -5), "native panic");
+    Check(rt.State(a) == Status.Failed, "native failed state");
+    Expect(Status.NoReply, () => rt.Call(quiet, "Add", 1L), "no reply type");
+    Check(Add(rt, b, 13) == 13, "sibling still runs");
+    rt.Publish(b, Image("converts")); // the fixture refuses to convert 13
+    Check(Add(rt, b, 1) == 14 && rt.Controls().Any(c => c.Kind == Status.ControlRolledBack), "failed migration rolls back");
+}
+using (var rt = new Runtime())
+{
+    var digest = Convert.FromHexString(File.ReadAllText(Path.Combine(images, "v1.sha256")).Trim());
+    ulong a;
+    using (var image = Image("v1", digest)) a = rt.SpawnNative("counter", image, "Add", "Total");
+    Check(Add(rt, a, 2) == 2, "a live actor keeps a disposed image");
+    Expect(Status.InvalidArg, () => Image("doubles", digest), "wrong digest");
+    Expect(Status.AbiMismatch, () => Image("unstubbed"), "no stub");
+    Expect(Status.AbiMismatch, () => Image("v1", manifest: addsManifest), "wrong manifest");
+    try { Image("missing"); Check(false, "missing file"); } catch (FileNotFoundException) { Check(true, "missing file"); }
+}
+
 Console.WriteLine($"dotnet: {passed} passed, {failed} failed");
 return failed == 0 ? 0 : 1;

@@ -15,20 +15,23 @@ ifeq ($(UNAME),Darwin)
 else
   SHLIB := $(BUILD)/libatto_actor.so
   SHFLAGS = -shared -Wl,-soname,libatto_actor.so
-  LDLIBS += -lpthread
+  LDLIBS += -lpthread -ldl
 endif
 STLIB := $(BUILD)/libatto_actor.a
 
-.PHONY: all test test-asan test-langs clean
+.PHONY: all images test test-asan test-tsan test-langs clean
 all: $(SHLIB) $(STLIB)
 
 $(BUILD)/actor.o: src/actor.c src/include/atto/actor.h | $(BUILD)
 	$(CC) $(WARN) $(CFLAGS) -Isrc/include -c $< -o $@
 
-$(SHLIB): $(BUILD)/actor.o
+$(BUILD)/native_image.o: src/native_image.c src/include/atto/native_image.h src/include/atto/actor.h | $(BUILD)
+	$(CC) $(WARN) $(CFLAGS) -Isrc/include -c $< -o $@
+
+$(SHLIB): $(BUILD)/actor.o $(BUILD)/native_image.o
 	$(CC) $(SHFLAGS) $^ -o $@ $(LDLIBS)
 
-$(STLIB): $(BUILD)/actor.o
+$(STLIB): $(BUILD)/actor.o $(BUILD)/native_image.o
 	ar rcs $@ $^
 
 $(BUILD):
@@ -40,15 +43,55 @@ $(BUILD)/test_core: src/tests/test_core.c src/actor.c src/include/atto/actor.h |
 $(BUILD)/test_cpp: src/tests/test_cpp.cpp src/include/atto/actor.hpp $(STLIB)
 	$(CXX) -std=c++17 -Wall -Wextra -Werror $(CFLAGS) -Isrc/include $< $(STLIB) -o $@ -lpthread
 
-test: all $(BUILD)/test_core $(BUILD)/test_cpp
+# Native actor images: hand-written ones that also misbehave. See
+# scripts/test-native-images.sh for images from the real compilers.
+IMAGES := $(BUILD)/images
+IMAGE_VARIANTS := v1=1 doubles=2 adds_field=3 renames=4 converts=5 rescales=6 frozen=7 \
+  bad_magic=20 bad_version=21 bad_flags=22 extra_slots=23 text_mail=24 bad_blocks=25
+IMAGE_CC = $(CC) -std=c11 -Wall -Wextra -Werror -fPIC -shared -Isrc/include
+ifeq ($(UNAME),Darwin)
+  ALLOW_UNDEFINED = -undefined dynamic_lookup
+endif
+
+images: $(IMAGES)/.built
+
+$(IMAGES)/.built: src/tests/native_image_fixture.c src/native_image_stub.c src/include/atto/native_image.h src/tests/adds_field.manifest Makefile
+	rm -rf $(IMAGES) && mkdir -p $(IMAGES)
+	for v in $(IMAGE_VARIANTS); do \
+	  $(IMAGE_CC) -DIMAGE=$${v#*=} src/tests/native_image_fixture.c src/native_image_stub.c \
+	    -o $(IMAGES)/$${v%=*}.image || exit 1; done
+	$(IMAGE_CC) $(ALLOW_UNDEFINED) -DIMAGE=1 src/tests/native_image_fixture.c -o $(IMAGES)/unstubbed.image
+	(shasum -a 256 $(IMAGES)/v1.image || sha256sum $(IMAGES)/v1.image) 2>/dev/null | cut -d' ' -f1 > $(IMAGES)/v1.sha256
+	cp src/tests/adds_field.manifest $(IMAGES)/
+	touch $@
+
+$(BUILD)/test_native_image: src/tests/test_native_image.c $(STLIB)
+	$(CC) -std=c11 -Wall -Wextra -Werror $(CFLAGS) -Isrc/include $< $(STLIB) -o $@ $(LDLIBS) -lpthread
+
+$(BUILD)/test_two_image_hosts: src/tests/test_two_image_hosts.c src/include/atto/native_image.h | $(BUILD)
+	$(CC) -std=gnu11 -Wall -Wextra -Werror $(CFLAGS) -Isrc/include $< -o $@ $(LDLIBS)
+
+test: all $(BUILD)/test_core $(BUILD)/test_cpp $(BUILD)/test_native_image $(BUILD)/test_two_image_hosts $(IMAGES)/.built
 	$(BUILD)/test_core
 	$(BUILD)/test_cpp
+	$(BUILD)/test_native_image $(IMAGES)
+	cp $(SHLIB) $(BUILD)/second-host.lib
+	$(BUILD)/test_two_image_hosts $(SHLIB) $(BUILD)/second-host.lib $(IMAGES)/v1.image
 
 # Address + UB sanitizers over the same conformance suite.
-test-asan: | $(BUILD)
+test-asan: $(IMAGES)/.built
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
 	  -Isrc/include src/tests/test_core.c src/actor.c -o $(BUILD)/test_core_asan -lpthread
 	$(BUILD)/test_core_asan
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+	  -Isrc/include src/tests/test_native_image.c src/native_image.c src/actor.c -o $(BUILD)/test_native_image_asan $(LDLIBS) -lpthread
+	$(BUILD)/test_native_image_asan $(IMAGES)
+
+# Publishing new images while several threads pump turns.
+test-tsan: $(IMAGES)/.built
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=thread \
+	  -Isrc/include src/tests/test_native_image.c src/native_image.c src/actor.c -o $(BUILD)/test_native_image_tsan $(LDLIBS) -lpthread
+	$(BUILD)/test_native_image_tsan $(IMAGES)
 
 test-langs: all
 	./scripts/test-langs.sh

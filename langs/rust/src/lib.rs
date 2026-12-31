@@ -4,9 +4,14 @@
 //! returns `Err` or panics ends its turn with `ATTO_E_GUEST_FAULT`; panics are
 //! caught here and never unwind into C.
 
+#[cfg(unix)]
+mod native;
 pub mod sys;
 
-use std::collections::{BTreeMap, HashMap};
+#[cfg(unix)]
+pub use native::{NativeImage, NativeOptions};
+
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -437,6 +442,11 @@ struct Slot {
 }
 
 pub struct Runtime {
+    /// Dropped before `sys`, as its C contract requires.
+    #[cfg(unix)]
+    native: Option<native::Host>,
+    /// Ids of compiled actors. Their messages are all `i64`.
+    native_actors: HashSet<ActorId>,
     sys: Arc<SysHandle>,
     actors: HashMap<ActorId, Slot>,
 }
@@ -445,7 +455,13 @@ impl Runtime {
     pub fn new(substrate: &str, tenant_budget: u64) -> Result<Self> {
         let mut s = ptr::null_mut();
         check(unsafe { sys::atto_system_create(sys::ATTO_ABI_MAJOR, cstr(substrate)?.as_ptr(), tenant_budget, &mut s) }, "system_create")?;
-        Ok(Runtime { sys: Arc::new(SysHandle(s)), actors: HashMap::new() })
+        Ok(Runtime {
+            #[cfg(unix)]
+            native: None,
+            native_actors: HashSet::new(),
+            sys: Arc::new(SysHandle(s)),
+            actors: HashMap::new(),
+        })
     }
 
     pub fn abi_version() -> u32 {
@@ -482,6 +498,9 @@ impl Runtime {
     where
         F: FnMut(&mut Turn) -> std::result::Result<(), Box<dyn std::error::Error>> + 'static,
     {
+        if self.native_actors.contains(&actor) {
+            return Err(Error { status: status::STATE, what: "upgrade: use publish for a native actor".into() });
+        }
         check(unsafe { sys::atto_actor_upgrade(self.raw(), actor, protocol.raw) }, "upgrade")?;
         let slot = self.actors.get_mut(&actor).ok_or(Error { status: status::NO_SUCH_ACTOR, what: "upgrade".into() })?;
         let old_h = std::mem::replace(&mut slot.handler, Box::new(handler));
@@ -517,7 +536,9 @@ impl Runtime {
                                               payload.as_mut_ptr(), pl, &mut pl) }, "ask_poll")?;
             tb.truncate(tl as usize);
             let ty = String::from_utf8(tb).unwrap_or_default();
-            let kind = self.actors.get(&ask.actor).and_then(|s| s.protocol.sends.get(&ty)).map(String::as_str).unwrap_or("bytes");
+            let native = self.native_actors.contains(&ask.actor);
+            let kind = if native { Some("i64") } else { None };
+            let kind = kind.or_else(|| self.actors.get(&ask.actor).and_then(|s| s.protocol.sends.get(&ty)).map(String::as_str)).unwrap_or("bytes");
             let value = Value::decode(kind, &payload)?;
             return Ok(Some(Reply { ty, value }));
         }
@@ -565,6 +586,10 @@ impl Runtime {
             return Ok(false);
         }
         check(st, "next_turn")?;
+        #[cfg(unix)]
+        if let Some(ran) = self.native.as_ref().and_then(|host| host.run_turn(t)) {
+            return ran.map(|()| true);
+        }
         let (mut actor, mut kind, mut sender) = (0u64, 0i32, 0u64);
         check(unsafe { sys::atto_turn_info(s, t, &mut actor, &mut sender, &mut kind) }, "turn_info")?;
         let (mut tl, mut pl) = (0u32, 0u32);

@@ -2,9 +2,12 @@ package io.github.attolang.actors;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.io.IOException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import static java.lang.foreign.ValueLayout.*;
@@ -80,6 +83,8 @@ public final class Runtime implements AutoCloseable {
     final Map<Long, Protocol> protocols = new ConcurrentHashMap<>();
     private final Map<Long, Handler> handlers = new ConcurrentHashMap<>();
     private final Map<Long, Object[]> previous = new ConcurrentHashMap<>();
+    private final Set<Long> natives = ConcurrentHashMap.newKeySet(); // compiled actors
+    private volatile MemorySegment nativeHost;                       // created with the first one
     private boolean closed;
 
     public Runtime() { this("jvm", 64L << 20); }
@@ -120,6 +125,7 @@ public final class Runtime implements AutoCloseable {
 
     /** Hot upgrade: h receives the MIGRATE turn first, then all later mail. Rolled back with the heap on failure. */
     public void upgrade(long actor, Protocol next, Handler h) {
+        if (natives.contains(actor)) throw new AttoException(Status.STATE, "upgrade: use publish for a native actor");
         Native.check(Native.call(Native.actorUpgrade, sys, actor, next.ptr), "upgrade");
         previous.put(actor, new Object[] {handlers.get(actor), protocols.get(actor)});
         handlers.put(actor, h);
@@ -147,6 +153,60 @@ public final class Runtime implements AutoCloseable {
         }
     }
 
+    public NativeImage loadImage(Path file, String actorType) throws IOException { return loadImage(file, actorType, null, null); }
+
+    /** See {@link NativeImage#NativeImage}. sha256 and manifest may be null. */
+    public NativeImage loadImage(Path file, String actorType, byte[] sha256, Path manifest) throws IOException {
+        return new NativeImage(file, actorType, sha256, manifest);
+    }
+
+    public long spawnNative(String name, NativeImage image, String message, String reply) {
+        return spawnNative(name, image, message, reply, 64 << 10, 0);
+    }
+
+    /**
+     * Run a compiled actor. It takes long messages of type {@code message} and answers with
+     * longs of type {@code reply}. Pass null if it never sends: a call then fails with
+     * NO_REPLY instead of returning a made-up 0.
+     */
+    public long spawnNative(String name, NativeImage image, String message, String reply, long maxHeap, int mailbox) {
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment o = a.allocate(NativeImage.Calls.OPTIONS), out = a.allocate(JAVA_LONG);
+            o.set(JAVA_INT, 0, (int) NativeImage.Calls.OPTIONS.byteSize());
+            o.set(JAVA_INT, 4, mailbox);
+            o.set(JAVA_LONG, 8, maxHeap);
+            o.set(ADDRESS, 16, a.allocateFrom(message));
+            if (reply != null) o.set(ADDRESS, 24, a.allocateFrom(reply));
+            Native.check(Native.call(NativeImage.Calls.spawn, nativeHost(), image.pointer(), a.allocateFrom(name), o, out),
+                "spawnNative " + name);
+            long id = out.get(JAVA_LONG, 0);
+            protocols.put(id, new Protocol(message, reply));
+            natives.add(id);
+            return id;
+        }
+    }
+
+    private synchronized MemorySegment nativeHost() {
+        if (nativeHost == null) {
+            try (Arena a = Arena.ofConfined()) {
+                MemorySegment out = a.allocate(ADDRESS);
+                Native.check(Native.call(NativeImage.Calls.hostCreate, sys, out), "native_host_create");
+                nativeHost = out.get(ADDRESS, 0);
+            }
+        }
+        return nativeHost;
+    }
+
+    /**
+     * Give a live compiled actor new code between two of its turns. State, mailbox and id
+     * stay. Fails with STATE if no rule can convert its state, or while an earlier migration
+     * still waits. A failed migration keeps the old state and code.
+     */
+    public void publish(long actor, NativeImage image) {
+        if (!natives.contains(actor)) throw new AttoException(Status.NO_SUCH_ACTOR, "publish: not a native actor");
+        Native.check(Native.call(NativeImage.Calls.publish, nativeHost, actor, image.pointer()), "publish");
+    }
+
     public boolean runOnce() {
         long t;
         try (Arena a = Arena.ofConfined()) {
@@ -155,6 +215,14 @@ public final class Runtime implements AutoCloseable {
             if (st == Status.IDLE) return false;
             Native.check(st, "next_turn");
             t = c.get(JAVA_LONG, 0);
+        }
+        MemorySegment host = nativeHost;
+        if (host != null) {
+            int st = Native.call(NativeImage.Calls.runTurn, host, t);
+            if (st != Status.NO_SUCH_ACTOR) { // that one means the actor is ours
+                Native.check(st, "native_run_turn");
+                return true;
+            }
         }
         int outcome = Status.OK;
         long actor = 0;
@@ -231,6 +299,8 @@ public final class Runtime implements AutoCloseable {
     public synchronized void close() {
         if (closed) return;
         closed = true;
+        if (nativeHost != null) NativeImage.destroyHost(nativeHost);
+        nativeHost = null;
         try {
             Native.systemDestroy.invokeExact(sys);
         } catch (Throwable t) {

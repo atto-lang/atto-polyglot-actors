@@ -19,6 +19,8 @@ jobs:
         run: make test
       - name: ASan + UBSan
         run: make test-asan
+      - name: Native images under TSan
+        run: make test-tsan
       - name: PHP FFI header in sync with atto/actor.h
         run: ./scripts/check-ffi-headers.sh
       - name: CMake build

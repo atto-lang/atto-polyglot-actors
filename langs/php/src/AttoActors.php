@@ -29,12 +29,20 @@ final class AttoException extends \RuntimeException
 final class Native
 {
     private static ?\FFI $ffi = null;
+    /** Whether the library can run compiled Atto actors. Set by ffi(). */
+    public static bool $images = false;
 
     public static function ffi(): \FFI
     {
         if (self::$ffi === null) {
             $lib = getenv('ATTO_ACTOR_LIB') ?: self::defaultPath();
-            self::$ffi = \FFI::cdef(file_get_contents(__DIR__ . '/atto_actor.ffi.h'), $lib);
+            $core = file_get_contents(__DIR__ . '/atto_actor.ffi.h');
+            try {
+                self::$ffi = \FFI::cdef($core . file_get_contents(__DIR__ . '/atto_native_image.ffi.h'), $lib);
+                self::$images = true;
+            } catch (\FFI\Exception) { // a library without native images, as on Windows
+                self::$ffi = \FFI::cdef($core, $lib);
+            }
         }
         return self::$ffi;
     }
@@ -391,13 +399,63 @@ final class Ask
     }
 }
 
+/**
+ * One actor compiled by atto-source.llvm or atto-source.cranelift and linked with
+ * native_image_stub.c. $sha256 (hex or 32 bytes) refuses any other file before its code
+ * runs. $manifest is the file the compiler wrote next to the image; it gives the real
+ * field names. Native code is trusted: a crash in it ends this process.
+ */
+final class NativeImage
+{
+    public readonly \FFI\CData $ptr;
+
+    public function __construct(string $path, public readonly string $actorType, ?string $sha256 = null, ?string $manifest = null)
+    {
+        $digest = $sha256 !== null && strlen($sha256) === 64 && ctype_xdigit($sha256) ? hex2bin($sha256) : $sha256;
+        if ($digest !== null && strlen($digest) !== 32) {
+            throw new \ValueError('sha256 must be 64 hex digits or 32 bytes');
+        }
+        foreach ([$path, $manifest] as $file) {
+            if ($file !== null && !is_readable($file)) {
+                throw new \RuntimeException("cannot read $file");
+            }
+        }
+        $f = Native::ffi();
+        if (!Native::$images) {
+            throw new \RuntimeException('this library cannot run native images');
+        }
+        $out = $f->new('atto_native_image*');
+        [$d] = Native::bytes($digest ?? '');
+        Native::check($f->atto_native_image_load($path, $d, $actorType, \FFI::addr($out)), "loadImage $path");
+        $this->ptr = $out; // from here on __destruct releases it, unless this constructor throws
+        if ($manifest !== null) {
+            $text = file_get_contents($manifest);
+            $st = $f->atto_native_image_describe($out, $text, strlen($text));
+            if ($st !== Status::OK) {
+                $f->atto_native_image_release($out); // PHP runs no destructor after a failed constructor
+                throw new AttoException($st, "manifest $manifest does not describe $path");
+            }
+        }
+    }
+
+    public function __destruct() { Native::ffi()->atto_native_image_release($this->ptr); }
+}
+
+/** What send, ask and call need to know about a compiled actor's messages. */
+final class NativeKinds
+{
+    public function __construct(public readonly array $receives, public readonly array $sends) {}
+}
+
 final class Runtime
 {
     public const ABI_MAJOR = 1;
     public readonly \FFI\CData $sys;
-    /** @var array<int, array{0: callable, 1: Protocol}> */
+    /** @var array<int, array{0: ?callable, 1: Protocol|NativeKinds}> */
     private array $actors = [], $previous = [];
     private bool $closed = false;
+    /** Runs compiled actors. Created with the first one. */
+    private ?\FFI\CData $native = null;
 
     public function __construct(string $substrate = 'zend', int $tenantBudget = 64 << 20)
     {
@@ -410,13 +468,17 @@ final class Runtime
     {
         if (!$this->closed) {
             $this->closed = true;
+            if ($this->native !== null) {
+                Native::ffi()->atto_native_host_destroy($this->native);
+                $this->native = null;
+            }
             Native::ffi()->atto_system_destroy($this->sys);
         }
     }
 
     public function __destruct() { $this->close(); }
 
-    public function protocolOf(int $id): Protocol { return $this->actors[$id][1]; }
+    public function protocolOf(int $id): Protocol|NativeKinds { return $this->actors[$id][1]; }
 
     /** $init is the START payload when the protocol declares onStart. */
     public function spawn(string $name, Protocol $p, callable $handler, int $maxHeap = 65536, int $mailbox = 0, mixed $init = null): int
@@ -428,8 +490,64 @@ final class Runtime
         return $c->cdata;
     }
 
+    public function loadImage(string $path, string $actorType, ?string $sha256 = null, ?string $manifest = null): NativeImage
+    {
+        return new NativeImage($path, $actorType, $sha256, $manifest);
+    }
+
+    /**
+     * Run a compiled actor. It takes int messages of type $message and answers with ints
+     * of type $reply. Leave $reply out if it never sends: a call then fails with NO_REPLY
+     * instead of returning a made-up 0.
+     */
+    public function spawnNative(string $name, NativeImage $image, string $message = 'Message', ?string $reply = null, int $maxHeap = 65536, int $mailbox = 0): int
+    {
+        $f = Native::ffi();
+        if ($this->native === null) {
+            $host = $f->new('atto_native_host*');
+            Native::check($f->atto_native_host_create($this->sys, \FFI::addr($host)), 'native_host_create');
+            $this->native = $host;
+        }
+        $o = $f->new('atto_native_options_fields');
+        $o->size = \FFI::sizeof($o);
+        $o->mailbox_capacity = $mailbox;
+        $o->max_heap_bytes = $maxHeap;
+        $keep = []; // the C strings must outlive the call
+        foreach (['message_type' => $message, 'reply_type' => $reply] as $field => $text) {
+            if ($text !== null) {
+                $n = strlen($text);
+                $keep[$field] = $f->new('char[' . ($n + 1) . ']'); // zeroed, so it ends in NUL
+                \FFI::memcpy($keep[$field], $text, $n);
+                $o->$field = $f->cast('char*', $keep[$field]);
+            }
+        }
+        $c = Native::cell('uint64_t');
+        $options = $f->cast('atto_native_options*', \FFI::addr($o));
+        Native::check($f->atto_native_spawn($this->native, $image->ptr, $name, $options, \FFI::addr($c)), "spawnNative $name");
+        $this->actors[$c->cdata] = [null, new NativeKinds([$message => 'i64'], $reply === null ? [] : [$reply => 'i64'])];
+        return $c->cdata;
+    }
+
+    /**
+     * Give a live compiled actor new code between two of its turns. State, mailbox and id
+     * stay. Fails with STATE if no rule can convert its state, or while an earlier migration
+     * still waits. A failed migration keeps the old state and code.
+     */
+    public function publish(int $actor, NativeImage $image): void
+    {
+        if (!$this->isNative($actor)) {
+            throw new AttoException(Status::NO_SUCH_ACTOR, 'publish: not a native actor');
+        }
+        Native::check(Native::ffi()->atto_native_publish($this->native, $actor, $image->ptr), 'publish');
+    }
+
+    private function isNative(int $actor): bool { return ($this->actors[$actor][1] ?? null) instanceof NativeKinds; }
+
     public function upgrade(int $actor, Protocol $next, callable $handler): void
     {
+        if ($this->isNative($actor)) {
+            throw new AttoException(Status::STATE, 'upgrade: use publish for a native actor');
+        }
         Native::check(Native::ffi()->atto_actor_upgrade($this->sys, $actor, $next->ptr), 'upgrade');
         $this->previous[$actor] = $this->actors[$actor];
         $this->actors[$actor] = [$handler, $next];
@@ -489,6 +607,13 @@ final class Runtime
         }
         Native::check($st, 'next_turn');
         $t = $c->cdata;
+        if ($this->native !== null) {
+            $st = Native::ffi()->atto_native_run_turn($this->native, $t);
+            if ($st !== Status::NO_SUCH_ACTOR) { // that one means the actor is ours
+                Native::check($st, 'native_run_turn');
+                return true;
+            }
+        }
         $outcome = Status::OK; $actor = null; $migrating = false;
         try {
             $turn = new Turn($this, $t);

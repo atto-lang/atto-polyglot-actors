@@ -438,16 +438,85 @@ class Ask:
         _check(_ask_cancel(self._rt._s, self.id), "ask_cancel")
 
 
+# ---- actors compiled from Atto source (atto/native_image.h) --------------------
+
+class _NativeOptions(C.Structure):
+    _fields_ = [("size", u32), ("mailbox_capacity", u32), ("max_heap_bytes", u64),
+                ("message_type", _cs), ("reply_type", _cs), ("field_names", C.c_void_p)]
+
+
+# The native layer is POSIX only, so a library may lack it.
+NATIVE_IMAGES = hasattr(_lib, "atto_native_image_load")
+if NATIVE_IMAGES:
+    _image, _host = C.c_void_p, C.c_void_p
+    _native_image_load = _fn("atto_native_image_load", i32, _cs, C.c_char_p, _cs, C.POINTER(_image))
+    _native_image_release = _fn("atto_native_image_release", None, _image)
+    _native_image_describe = _fn("atto_native_image_describe", i32, _image, _cs, u32)
+    _native_host_create = _fn("atto_native_host_create", i32, _sys, C.POINTER(_host))
+    _native_host_destroy = _fn("atto_native_host_destroy", None, _host)
+    _native_spawn = _fn("atto_native_spawn", i32, _host, _image, _cs, C.POINTER(_NativeOptions), C.POINTER(u64))
+    _native_publish = _fn("atto_native_publish", i32, _host, u64, _image)
+    _native_run_turn = _fn("atto_native_run_turn", i32, _host, u64)
+
+
+class NativeImage:
+    """One actor compiled by atto-source.llvm or atto-source.cranelift and linked
+    with native_image_stub.c. Any number of actors and runtimes can use it.
+
+    sha256 (hex or 32 bytes) refuses a file with any other digest before its code
+    runs; take it from a trusted release record. manifest is the path of the file
+    the compiler wrote next to the image, and gives the real field names.
+
+    Native code is trusted: a crash in it takes this process down.
+    """
+
+    def __init__(self, path, actor_type, sha256=None, manifest=None):
+        self._p = None
+        if not NATIVE_IMAGES:
+            raise RuntimeError("this build of the atto actor library cannot run native images")
+        path = os.fspath(path)
+        digest = bytes.fromhex(sha256) if isinstance(sha256, str) else sha256
+        if digest is not None and len(digest) != 32:
+            raise ValueError("sha256 must be 64 hex digits or 32 bytes")
+        with open(path, "rb"):  # a missing file is Python's error to raise
+            pass
+        p = _image()
+        _check(_native_image_load(os.fsencode(path), digest, actor_type.encode(), C.byref(p)), "load_image " + path)
+        self._p, self.actor_type = p, actor_type
+        if manifest is not None:
+            with open(manifest, "rb") as f:
+                text = f.read()
+            _check(_native_image_describe(p, text, len(text)), "manifest %s does not describe %s" % (manifest, path))
+
+    def __del__(self):
+        if getattr(self, "_p", None):
+            _native_image_release(self._p)
+            self._p = None
+
+
+class _NativeKinds:
+    """What send, ask and call need to know about a native actor's messages."""
+    start_kind = None
+
+    def __init__(self, message, reply):
+        self.receives_kinds = {message: "i64"}
+        self.sends_kinds = {reply: "i64"} if reply else {}
+
+
 class Runtime:
     def __init__(self, substrate="cpython", tenant_budget=64 << 20):
         s = _sys()
         _check(_system_create(ABI_MAJOR, substrate.encode(), tenant_budget, C.byref(s)), "atto_system_create")
         self._s = s
         self._handlers, self._protocols = {}, {}
+        self._native = None  # created with the first native actor
         self._previous = {}  # actor -> (handler, protocol) to restore if a migration rolls back
 
     def close(self):
-        if self._s:
+        if getattr(self, "_native", None):
+            _native_host_destroy(self._native)
+            self._native = None
+        if getattr(self, "_s", None):
             _system_destroy(self._s)
             self._s = None
 
@@ -470,8 +539,39 @@ class Runtime:
         self._handlers[out.value], self._protocols[out.value] = handler, protocol
         return out.value
 
+    load_image = staticmethod(NativeImage)
+
+    def spawn_native(self, name, image, message="Message", reply=None, max_heap=64 << 10, mailbox=0):
+        """Run an actor compiled from Atto source. It takes int messages of type
+        `message` and answers with ints of type `reply`. An image cannot say
+        whether its actor answers, so leave reply out if it never sends: a call
+        then raises ATTO_E_NO_REPLY instead of returning a made-up 0."""
+        if self._native is None:
+            h = _host()
+            _check(_native_host_create(self._s, C.byref(h)), "native_host_create")
+            self._native = h
+        options = _NativeOptions(C.sizeof(_NativeOptions), mailbox, max_heap, message.encode(),
+                                 reply.encode() if reply else None, None)
+        out = u64()
+        _check(_native_spawn(self._native, image._p, name.encode(), C.byref(options), C.byref(out)),
+               "spawn_native " + name)
+        self._protocols[out.value] = _NativeKinds(message, reply)
+        return out.value
+
+    def publish(self, actor, image):
+        """Give a live native actor new code between two of its turns. State, mailbox
+        and id stay. If the state layout changed, the next turn migrates it, and a
+        failed migration keeps the old state and code (CONTROL_ROLLED_BACK).
+        Raises ATTO_E_STATE if no rule can convert the state, or while an earlier
+        migration is still waiting to run."""
+        if not isinstance(self._protocols.get(actor), _NativeKinds):
+            raise AttoError(ATTO_E_NO_SUCH_ACTOR, "publish: not a native actor of this runtime")
+        _check(_native_publish(self._native, actor, image._p), "publish")
+
     def upgrade(self, actor, protocol, handler):
         """Hot upgrade: handler gets the MIGRATE turn first (turn.is_migration), then all later mail."""
+        if isinstance(self._protocols.get(actor), _NativeKinds):
+            raise AttoError(ATTO_E_STATE, "upgrade: use publish() for a native actor")
         _check(_actor_upgrade(self._s, actor, protocol._p), "upgrade")
         self._previous[actor] = (self._handlers[actor], self._protocols[actor])
         self._handlers[actor], self._protocols[actor] = handler, protocol
@@ -518,6 +618,11 @@ class Runtime:
         if st == IDLE:
             return False
         _check(st, "next_turn")
+        if self._native is not None:
+            st = _native_run_turn(self._native, t.value)
+            if st != ATTO_E_NO_SUCH_ACTOR:  # that one means the actor is ours
+                _check(st, "native_run_turn")
+                return True
         outcome, actor, migrating = OK, None, False
         try:
             turn = Turn(self, t.value)
@@ -574,6 +679,6 @@ class Runtime:
         return b.value.decode()
 
 
-__all__ = ["Runtime", "Protocol", "Turn", "Ticket", "Ask", "ActorRef", "AttoError", "HOST", "abi_version",
+__all__ = ["Runtime", "Protocol", "Turn", "Ticket", "Ask", "ActorRef", "NativeImage", "NATIVE_IMAGES", "AttoError", "HOST", "abi_version",
            "enc_value", "dec_value",
            "enc_i64", "dec_i64", "enc_f64", "dec_f64", "enc_bool", "enc_utf8"]

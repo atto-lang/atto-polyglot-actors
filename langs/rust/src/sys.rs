@@ -64,3 +64,41 @@ extern "C" {
     pub fn atto_wake(sys: *mut atto_system, ticket: u64, ty: *const c_char, payload: *const u8, len: u32) -> atto_status;
     pub fn atto_ticket_cancel(sys: *mut atto_system, ticket: u64) -> atto_status;
 }
+
+/// Actors compiled from Atto source (src/include/atto/native_image.h).
+#[cfg(unix)]
+pub mod native {
+    use super::{atto_status, atto_system};
+    use std::os::raw::c_char;
+
+    #[repr(C)]
+    pub struct atto_native_image {
+        _private: [u8; 0],
+    }
+    #[repr(C)]
+    pub struct atto_native_host {
+        _private: [u8; 0],
+    }
+    #[repr(C)]
+    pub struct atto_native_options {
+        pub size: u32,
+        pub mailbox_capacity: u32,
+        pub max_heap_bytes: u64,
+        pub message_type: *const c_char,
+        pub reply_type: *const c_char,
+        pub field_names: *const *const c_char,
+    }
+
+    extern "C" {
+        pub fn atto_native_image_load(path: *const c_char, sha256: *const u8, ty: *const c_char,
+                                      out: *mut *mut atto_native_image) -> atto_status;
+        pub fn atto_native_image_release(image: *mut atto_native_image);
+        pub fn atto_native_image_describe(image: *mut atto_native_image, text: *const c_char, len: u32) -> atto_status;
+        pub fn atto_native_host_create(sys: *mut atto_system, out: *mut *mut atto_native_host) -> atto_status;
+        pub fn atto_native_host_destroy(host: *mut atto_native_host);
+        pub fn atto_native_spawn(host: *mut atto_native_host, image: *mut atto_native_image, name: *const c_char,
+                                 options: *const atto_native_options, out: *mut u64) -> atto_status;
+        pub fn atto_native_publish(host: *mut atto_native_host, actor: u64, next: *mut atto_native_image) -> atto_status;
+        pub fn atto_native_run_turn(host: *mut atto_native_host, turn: u64) -> atto_status;
+    }
+}

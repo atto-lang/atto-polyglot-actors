@@ -1,13 +1,16 @@
-// Compiles the native core (src/actor.c) into a static library with the system
+// Compiles the native core (src/*.c) into a static library with the system
 // C compiler. No build-dependencies: set CC to override the compiler, or
 // ATTO_ACTOR_LIB_DIR to link a prebuilt libatto_actor instead.
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("../..");
-    let src = root.join("src/actor.c");
-    println!("cargo:rerun-if-changed={}", src.display());
-    println!("cargo:rerun-if-changed={}", root.join("src/include/atto/actor.h").display());
+    // Compiled Atto actors need dlopen, so that part is Unix only.
+    let unix = env::var_os("CARGO_CFG_UNIX").is_some();
+    let sources: &[&str] = if unix { &["actor", "native_image"] } else { &["actor"] };
+    for file in ["actor.c", "native_image.c", "include/atto/actor.h", "include/atto/native_image.h"] {
+        println!("cargo:rerun-if-changed={}", root.join("src").join(file).display());
+    }
     println!("cargo:rerun-if-env-changed=ATTO_ACTOR_LIB_DIR");
 
     if let Ok(dir) = env::var("ATTO_ACTOR_LIB_DIR") {
@@ -16,22 +19,26 @@ fn main() {
         return;
     }
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let obj = out.join("actor.o");
     let cc = env::var("CC").unwrap_or_else(|_| "cc".into());
-    let ok = Command::new(&cc)
-        .args(["-std=c11", "-O2", "-fPIC", "-c"])
-        .arg(format!("-I{}", root.join("src/include").display()))
-        .arg(&src)
-        .arg("-o")
-        .arg(&obj)
-        .status()
-        .expect("failed to run the C compiler")
-        .success();
-    assert!(ok, "compiling src/actor.c failed");
+    let mut objects = Vec::new();
+    for name in sources {
+        let obj = out.join(format!("{name}.o"));
+        let ok = Command::new(&cc)
+            .args(["-std=c11", "-O2", "-fPIC", "-c"])
+            .arg(format!("-I{}", root.join("src/include").display()))
+            .arg(root.join(format!("src/{name}.c")))
+            .arg("-o")
+            .arg(&obj)
+            .status()
+            .expect("failed to run the C compiler")
+            .success();
+        assert!(ok, "compiling src/{name}.c failed");
+        objects.push(obj);
+    }
     let ok = Command::new("ar")
         .arg("rcs")
         .arg(out.join("libatto_actor.a"))
-        .arg(&obj)
+        .args(&objects)
         .status()
         .expect("failed to run ar")
         .success();
@@ -40,5 +47,6 @@ fn main() {
     println!("cargo:rustc-link-lib=static=atto_actor");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         println!("cargo:rustc-link-lib=pthread");
+        println!("cargo:rustc-link-lib=dl");
     }
 }

@@ -126,6 +126,12 @@ The same actor looks the same in every binding: `spawn(name, protocol, handler)`
 
 ## Status
 
+**Compiled Atto actors.** `atto/native_image.h` runs actors compiled by
+[atto-source.llvm](https://github.com/atto-lang/atto-source.llvm) or
+[atto-source.cranelift](https://github.com/atto-lang/atto-source.cranelift) in the
+same system as Python, Go or Java actors, and swaps their code while they are
+live. See [docs/NATIVE_IMAGES.md](docs/NATIVE_IMAGES.md).
+
 Each binding runs the same conformance scenario: round trip, heap isolation at
 the same offset, neutral-type negatives, guest fault containment with refund,
 admission denial, a wake ticket from another thread/goroutine/process, hot

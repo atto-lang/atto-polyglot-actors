@@ -3,6 +3,7 @@
 // Handlers run on the JS thread that calls run(); a throwing handler ends its
 // turn with ATTO_E_GUEST_FAULT and never unwinds into C. Ids are BigInt.
 
+const fs = require('fs');
 const path = require('path');
 const native = require(process.env.ATTO_NODE_ADDON ||
   path.join(__dirname, 'build', 'Release', 'atto_actors.node'));
@@ -169,12 +170,33 @@ class Turn {
   }
 }
 
+// One actor compiled by atto-source.llvm or atto-source.cranelift and linked with
+// native_image_stub.c. sha256 (hex or 32 bytes) refuses any other file before its
+// code runs. manifest is the file the compiler wrote next to the image; it gives
+// the real field names. Native code is trusted: a crash in it ends this process.
+class NativeImage {
+  constructor(file, actorType, { sha256, manifest } = {}) {
+    if (!native.nativeImageLoad) throw new Error('this build cannot run native images');
+    const digest = typeof sha256 === 'string' ? Buffer.from(sha256, 'hex') : sha256;
+    if (digest !== undefined && digest.length !== 32) throw new RangeError('sha256 must be 64 hex digits or 32 bytes');
+    fs.accessSync(file, fs.constants.R_OK); // a missing file is Node's error to throw
+    const [st, image] = native.nativeImageLoad(String(file), digest, actorType);
+    check(st, `loadImage ${file}`);
+    this._p = image;
+    this.actorType = actorType;
+    if (manifest !== undefined) {
+      check(native.nativeImageDescribe(image, fs.readFileSync(manifest)), `manifest ${manifest} does not describe ${file}`);
+    }
+  }
+}
+
 class Runtime {
   constructor({ substrate = 'node', tenantBudget = 64n << 20n } = {}) {
     const [st, s] = native.systemCreate(ABI_MAJOR, substrate, BigInt(tenantBudget));
     check(st, 'systemCreate');
     this._s = s;
     this._handlers = new Map(); this._protocols = new Map(); this._previous = new Map();
+    this._native = new Set(); // ids of compiled actors
   }
   close() { if (this._s) { native.systemDestroy(this._s); this._s = null; } }
   spawn(name, protocol, handler, { maxHeap = 64 << 10, mailbox = 0, init } = {}) {
@@ -184,7 +206,26 @@ class Runtime {
     this._handlers.set(id, handler); this._protocols.set(id, protocol);
     return id;
   }
+  loadImage(file, actorType, options) { return new NativeImage(file, actorType, options); }
+  // Run a compiled actor. It takes int messages of type `message` and answers with
+  // ints of type `reply`. Leave reply out if it never sends: a call then throws
+  // ATTO_E_NO_REPLY instead of returning a made-up 0.
+  spawnNative(name, image, { message = 'Message', reply = null, maxHeap = 64 << 10, mailbox = 0 } = {}) {
+    const [st, id] = native.nativeSpawn(this._s, image._p, name, message, reply, BigInt(maxHeap), mailbox);
+    check(st, `spawnNative ${name}`);
+    this._protocols.set(id, { receivesKinds: { [message]: 'i64' }, sendsKinds: reply ? { [reply]: 'i64' } : {} });
+    this._native.add(id);
+    return id;
+  }
+  // Give a live compiled actor new code between two of its turns. State, mailbox and
+  // id stay. Throws ATTO_E_STATE if no rule can convert its state, or while an
+  // earlier migration still waits. A failed migration keeps the old state and code.
+  publish(actor, image) {
+    if (!this._native.has(actor)) throw new AttoError(S.ATTO_E_NO_SUCH_ACTOR, 'publish: not a native actor');
+    check(native.nativePublish(this._s, actor, image._p), 'publish');
+  }
   upgrade(actor, protocol, handler) {
+    if (this._native.has(actor)) throw new AttoError(S.ATTO_E_STATE, 'upgrade: use publish() for a native actor');
     check(native.actorUpgrade(this._s, actor, protocol._p), 'upgrade');
     this._previous.set(actor, [this._handlers.get(actor), this._protocols.get(actor)]);
     this._handlers.set(actor, handler); this._protocols.set(actor, protocol);
@@ -229,6 +270,10 @@ class Runtime {
     const [st, t] = native.nextTurn(this._s);
     if (st === S.ATTO_IDLE) return false;
     check(st, 'nextTurn');
+    if (this._native.size) {
+      const ran = native.nativeRunTurn(this._s, t);
+      if (ran !== S.ATTO_E_NO_SUCH_ACTOR) { check(ran, 'nativeRunTurn'); return true; } // else it is ours
+    }
     let outcome = S.ATTO_OK, actor = null, migrating = false;
     try {
       const turn = new Turn(this, t);
@@ -265,6 +310,6 @@ class Runtime {
 }
 
 module.exports = {
-  Runtime, Protocol, Turn, AttoError, codec, HOST, ActorState, Control, Status: S, ActorRef, encodeValue, decodeValue,
+  Runtime, Protocol, Turn, NativeImage, AttoError, codec, HOST, ActorState, Control, Status: S, ActorRef, encodeValue, decodeValue,
   abiVersion: native.abiVersion,
 };

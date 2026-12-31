@@ -23,6 +23,14 @@ public final class Protocol implements AutoCloseable {
         }
     }
 
+    /** Only what send, ask and call need to know about a compiled actor's messages. */
+    Protocol(String message, String reply) {
+        ptr = MemorySegment.NULL;
+        closed = true;
+        receives.put(message, "i64");
+        if (reply != null) sends.put(reply, "i64");
+    }
+
     public Protocol receives(String type, String kind) {
         try (Arena a = Arena.ofConfined()) {
             Native.check(Native.call(Native.protocolReceives, ptr, a.allocateFrom(type), a.allocateFrom(kind)), "receives " + type);

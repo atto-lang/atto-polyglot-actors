@@ -1,27 +1,39 @@
-/* Erlang NIF over atto/actor.h. Every call is short and non-blocking (the core
- * holds one mutex for microseconds), so these run on normal schedulers.
+/* Erlang NIF over atto/actor.h and atto/native_image.h. Every core call is short and
+ * non-blocking (the core holds one mutex for microseconds), so these run on normal
+ * schedulers. Loading an image and running compiled actors use dirty schedulers.
  * Returns ok | {ok, ...} | {error, Status}. Ids are integers (u64), payloads binaries. */
 #include <erl_nif.h>
 #include <string.h>
 #include "atto/actor.h"
+#include "atto/native_image.h"
 
-static ErlNifResourceType *SYS_RT, *PROTO_RT;
-typedef struct { atto_system *s; } sys_res;
+static ErlNifResourceType *SYS_RT, *PROTO_RT, *IMAGE_RT;
+static ErlNifMutex *HOST_LOCK; /* guards creation of sys_res.native */
+/* native: runs compiled Atto actors in s. Always destroyed before s. */
+typedef struct { atto_system *s; atto_native_host *native; } sys_res;
+typedef struct { atto_native_image *image; } image_res;
 typedef struct { atto_protocol *p; } proto_res;
 
 static ERL_NIF_TERM A_OK, A_ERROR, A_TRUE, A_FALSE, A_IDLE;
 
-static void sys_dtor(ErlNifEnv *env, void *obj) { (void)env; sys_res *r = obj; atto_system_destroy(r->s); r->s = NULL; }
+static void sys_close(sys_res *r) {
+    atto_native_host_destroy(r->native); r->native = NULL;
+    atto_system_destroy(r->s); r->s = NULL;
+}
+static void sys_dtor(ErlNifEnv *env, void *obj) { (void)env; sys_close(obj); }
+static void image_dtor(ErlNifEnv *env, void *obj) { (void)env; image_res *r = obj; atto_native_image_release(r->image); }
 static void proto_dtor(ErlNifEnv *env, void *obj) { (void)env; proto_res *r = obj; atto_protocol_destroy(r->p); r->p = NULL; }
 
 static int load(ErlNifEnv *env, void **priv, ERL_NIF_TERM info) {
     (void)priv; (void)info;
     SYS_RT = enif_open_resource_type(env, NULL, "atto_system", sys_dtor, ERL_NIF_RT_CREATE, NULL);
     PROTO_RT = enif_open_resource_type(env, NULL, "atto_protocol", proto_dtor, ERL_NIF_RT_CREATE, NULL);
+    IMAGE_RT = enif_open_resource_type(env, NULL, "atto_native_image", image_dtor, ERL_NIF_RT_CREATE, NULL);
+    HOST_LOCK = enif_mutex_create("atto_native_host");
     A_OK = enif_make_atom(env, "ok"); A_ERROR = enif_make_atom(env, "error");
     A_TRUE = enif_make_atom(env, "true"); A_FALSE = enif_make_atom(env, "false");
     A_IDLE = enif_make_atom(env, "idle");
-    return SYS_RT && PROTO_RT ? 0 : 1;
+    return SYS_RT && PROTO_RT && IMAGE_RT && HOST_LOCK ? 0 : 1;
 }
 
 static ERL_NIF_TERM status(ErlNifEnv *env, atto_status st) {
@@ -60,14 +72,14 @@ static ERL_NIF_TERM n_system_create(ErlNifEnv *env, int argc, const ERL_NIF_TERM
     atto_system *s = NULL;
     atto_status st = atto_system_create(abi, sub, budget, &s);
     if (st != ATTO_OK) return status(env, st);
-    sys_res *r = enif_alloc_resource(SYS_RT, sizeof *r); r->s = s;
+    sys_res *r = enif_alloc_resource(SYS_RT, sizeof *r); r->s = s; r->native = NULL;
     ERL_NIF_TERM t = enif_make_resource(env, r); enif_release_resource(r);
     return ok2(env, t);
 }
 static ERL_NIF_TERM n_system_destroy(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc; sys_res *r;
     if (!enif_get_resource(env, argv[0], SYS_RT, (void **)&r)) return enif_make_badarg(env);
-    atto_system_destroy(r->s); r->s = NULL;
+    sys_close(r);
     return A_OK;
 }
 static ERL_NIF_TERM n_system_stats(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
@@ -242,7 +254,51 @@ static ERL_NIF_TERM n_ticket_cancel(ErlNifEnv *env, int argc, const ERL_NIF_TERM
     (void)argc; SYS(0, s); U64(1, k); return status(env, atto_ticket_cancel(s, k));
 }
 
+/* native_image_load(Path, Sha256 | <<>>, ActorType) */
+static ERL_NIF_TERM n_native_image_load(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc; BIN(1, digest); STR(2, type);
+    char path[4096]; if (!get_str(env, argv[0], path, sizeof path)) return enif_make_badarg(env);
+    if (digest.size != 0 && digest.size != 32) return enif_make_badarg(env);
+    atto_native_image *image = NULL;
+    atto_status st = atto_native_image_load(path, digest.size ? digest.data : NULL, type, &image);
+    if (st != ATTO_OK) return status(env, st);
+    image_res *r = enif_alloc_resource(IMAGE_RT, sizeof *r); r->image = image;
+    ERL_NIF_TERM t = enif_make_resource(env, r); enif_release_resource(r);
+    return ok2(env, t);
+}
+#define IMAGE(i, v) image_res *v; if (!enif_get_resource(env, argv[i], IMAGE_RT, (void **)&v)) return enif_make_badarg(env)
+#define OPEN_SYS(i, v) sys_res *v; if (!enif_get_resource(env, argv[i], SYS_RT, (void **)&v) || !v->s) return enif_make_badarg(env)
+static ERL_NIF_TERM n_native_image_describe(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc; IMAGE(0, image); BIN(1, text);
+    return status(env, atto_native_image_describe(image->image, (const char *)text.data, (uint32_t)text.size));
+}
+/* native_spawn(Sys, Image, Name, Message, Reply | <<>>, MaxHeap, Mailbox) */
+static ERL_NIF_TERM n_native_spawn(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc; OPEN_SYS(0, r); IMAGE(1, image); STR(2, name); STR(3, message); STR(4, reply); U64(5, heap); U32(6, mbox);
+    const atto_native_options o = {.size = sizeof o, .mailbox_capacity = mbox, .max_heap_bytes = heap,
+                                   .message_type = message, .reply_type = reply[0] ? reply : NULL};
+    enif_mutex_lock(HOST_LOCK);
+    atto_status st = r->native ? ATTO_OK : atto_native_host_create(r->s, &r->native);
+    enif_mutex_unlock(HOST_LOCK);
+    atto_actor_id id = 0;
+    if (st == ATTO_OK) st = atto_native_spawn(r->native, image->image, name, &o, &id);
+    return st ? status(env, st) : ok2(env, u64(env, id));
+}
+static ERL_NIF_TERM n_native_publish(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc; OPEN_SYS(0, r); U64(1, a); IMAGE(2, image);
+    return status(env, atto_native_publish(r->native, a, image->image));
+}
+static ERL_NIF_TERM n_native_run_turn(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc; OPEN_SYS(0, r); U64(1, t);
+    return status(env, atto_native_run_turn(r->native, t));
+}
+
 static ErlNifFunc funcs[] = {
+    {"native_image_load", 3, n_native_image_load, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"native_image_describe", 2, n_native_image_describe, 0},
+    {"native_spawn", 7, n_native_spawn, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"native_publish", 3, n_native_publish, 0},
+    {"native_run_turn", 2, n_native_run_turn, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"abi_version", 0, n_abi_version, 0}, {"system_create", 3, n_system_create, 0},
     {"system_destroy", 1, n_system_destroy, 0}, {"system_stats", 1, n_system_stats, 0},
     {"protocol_create", 0, n_protocol_create, 0}, {"protocol_receives", 3, n_protocol_receives, 0},

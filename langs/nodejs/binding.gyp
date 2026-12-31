@@ -5,7 +5,11 @@
     "sources": ["src/addon.c", "../../src/actor.c"],
     "include_dirs": ["../../src/include"],
     "defines": ["NAPI_VERSION=8"],
-    "cflags": ["-std=c11"]
+    "cflags": ["-std=c11"],
+    "conditions": [
+      ["OS!='win'", { "sources": ["../../src/native_image.c"] }],
+      ["OS=='linux'", { "libraries": ["-ldl"] }]
+    ]
   }],
   "conditions": [
     ["with_console_abi==1", {

@@ -22,7 +22,7 @@ final class Native {
         return Path.of(root, "build", name).toAbsolutePath();
     }
 
-    private static MethodHandle fn(String name, MemoryLayout ret, MemoryLayout... args) {
+    static MethodHandle fn(String name, MemoryLayout ret, MemoryLayout... args) {
         FunctionDescriptor d = ret == null ? FunctionDescriptor.ofVoid(args) : FunctionDescriptor.of(ret, args);
         return LINKER.downcallHandle(LIB.find(name).orElseThrow(() -> new UnsatisfiedLinkError(name)), d);
     }

@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace Atto.Actors;
@@ -150,6 +151,14 @@ public sealed class Protocol : IDisposable
         AttoException.Check(Native.atto_protocol_create(out Ptr), "protocol_create");
     }
 
+    /// <summary>Only what Send, Ask and Call need to know about a compiled actor's messages.</summary>
+    internal Protocol(string message, string? reply)
+    {
+        _disposed = true;
+        ReceivesKinds[message] = "i64";
+        if (reply is not null) SendsKinds[reply] = "i64";
+    }
+
     public Protocol Receives(string type, string kind) { AttoException.Check(Native.atto_protocol_receives(Ptr, type, kind), type); ReceivesKinds[type] = kind; return this; }
     public Protocol Sends(string type, string kind) { AttoException.Check(Native.atto_protocol_sends(Ptr, type, kind), type); SendsKinds[type] = kind; return this; }
     public Protocol State(uint version) { AttoException.Check(Native.atto_protocol_state(Ptr, version), "state"); return this; }
@@ -298,6 +307,8 @@ public sealed unsafe class Runtime : IDisposable
     internal readonly IntPtr Sys;
     private readonly Dictionary<ulong, (Action<Turn> Handler, Protocol Protocol)> _actors = new();
     private readonly Dictionary<ulong, (Action<Turn>, Protocol)> _previous = new();
+    private readonly HashSet<ulong> _natives = new(); // compiled actors
+    private IntPtr _nativeHost;                       // created with the first one
 
     public Runtime(string substrate = "clr", ulong tenantBudget = 64UL << 20)
     {
@@ -323,8 +334,55 @@ public sealed unsafe class Runtime : IDisposable
         return id;
     }
 
+    public NativeImage LoadImage(string path, string actorType, byte[]? sha256 = null, string? manifest = null) =>
+        new(path, actorType, sha256, manifest);
+
+    /// <summary>
+    /// Run a compiled actor. It takes long messages of type <paramref name="message"/> and answers with longs of
+    /// type <paramref name="reply"/>. Leave reply out if it never sends: a call then fails with NoReply instead of
+    /// returning a made-up 0.
+    /// </summary>
+    public ulong SpawnNative(string name, NativeImage image, string message = "Message", string? reply = null,
+                             ulong maxHeap = 64 << 10, uint mailbox = 0)
+    {
+        if (_nativeHost == IntPtr.Zero)
+            AttoException.Check(Native.atto_native_host_create(Sys, out _nativeHost), "native_host_create");
+        var o = new Native.NativeOptions
+        {
+            Size = (uint)sizeof(Native.NativeOptions), MailboxCapacity = mailbox, MaxHeapBytes = maxHeap,
+            MessageType = Marshal.StringToCoTaskMemUTF8(message), ReplyType = Marshal.StringToCoTaskMemUTF8(reply),
+        };
+        ulong id;
+        try
+        {
+            AttoException.Check(Native.atto_native_spawn(_nativeHost, image.Ptr, name, &o, out id), "SpawnNative " + name);
+        }
+        finally
+        {
+            Marshal.FreeCoTaskMem(o.MessageType);
+            Marshal.FreeCoTaskMem(o.ReplyType);
+        }
+        GC.KeepAlive(image);
+        _actors[id] = (_ => throw new InvalidOperationException("compiled actor"), new Protocol(message, reply));
+        _natives.Add(id);
+        return id;
+    }
+
+    /// <summary>
+    /// Give a live compiled actor new code between two of its turns. State, mailbox and id stay. Fails with State if
+    /// no rule can convert its state, or while an earlier migration still waits. A failed migration keeps the old
+    /// state and code.
+    /// </summary>
+    public void Publish(ulong actor, NativeImage image)
+    {
+        if (!_natives.Contains(actor)) throw new AttoException(Status.NoSuchActor, "Publish: not a native actor");
+        AttoException.Check(Native.atto_native_publish(_nativeHost, actor, image.Ptr), "Publish");
+        GC.KeepAlive(image);
+    }
+
     public void Upgrade(ulong actor, Protocol next, Action<Turn> handler)
     {
+        if (_natives.Contains(actor)) throw new AttoException(Status.State, "Upgrade: use Publish for a native actor");
         AttoException.Check(Native.atto_actor_upgrade(Sys, actor, next.Ptr), "upgrade");
         _previous[actor] = _actors[actor];
         _actors[actor] = (handler, next);
@@ -366,6 +424,11 @@ public sealed unsafe class Runtime : IDisposable
         var st = Native.atto_next_turn(Sys, out var t);
         if (st == Status.Idle) return false;
         AttoException.Check(st, "next_turn");
+        if (_nativeHost != IntPtr.Zero)
+        {
+            st = Native.atto_native_run_turn(_nativeHost, t);
+            if (st != Status.NoSuchActor) { AttoException.Check(st, "native_run_turn"); return true; } // else it is ours
+        }
         int outcome = Status.Ok;
         ulong actor = 0;
         var migrating = false;
@@ -422,5 +485,11 @@ public sealed unsafe class Runtime : IDisposable
     }
 
     private bool _disposed;
-    public void Dispose() { if (!_disposed) { _disposed = true; Native.atto_system_destroy(Sys); } }
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        if (_nativeHost != IntPtr.Zero) Native.atto_native_host_destroy(_nativeHost);
+        Native.atto_system_destroy(Sys);
+    }
 }
