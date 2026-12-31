@@ -9,6 +9,8 @@
 
 static atto_system *sys;
 static atto_native_host *host;
+static atto_native_image *loaded[16];
+static int loaded_count;
 
 #define NEED(c) do { if (!(c)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
 
@@ -26,7 +28,8 @@ static atto_native_image *load(const char *dir, const char *name) {
     size_t n = fread(manifest, 1, sizeof manifest, f);
     fclose(f);
     NEED(atto_native_image_describe(image, manifest, (uint32_t)n) == ATTO_OK);
-    return image;
+    NEED(loaded_count < 16);
+    return loaded[loaded_count++] = image;
 }
 static atto_actor_id spawn(atto_native_image *image) {
     const atto_native_options o = {.size = sizeof o, .message_type = "Add", .reply_type = "Total"};
@@ -112,6 +115,7 @@ int main(int argc, char **argv) {
     NEED(ask(d, 1, &reply) == ATTO_E_GUEST_FAULT);
     printf("COMPILED_IMAGE_PASS");
     atto_native_host_destroy(host);
+    while (loaded_count) atto_native_image_release(loaded[--loaded_count]);
     atto_system_destroy(sys);
     return 0;
 }
