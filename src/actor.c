@@ -35,7 +35,9 @@ typedef pthread_mutex_t atto_mutex;
 
 #define DEFAULT_MAILBOX   1024u
 #define MAX_SLOTS         ((1u << 24) - 1u)
-#define REUSE_THRESHOLD   4096u          /* keep tombstones observable until this many slots */
+#ifndef REUSE_THRESHOLD                  /* tests lower it */
+#  define REUSE_THRESHOLD 4096u          /* keep tombstones observable until this many slots */
+#endif
 #define MAX_TYPE_NAME     128u
 #define MAX_LABEL         256u
 #define TURN_SEQ_MASK     ((((uint64_t)1) << 40) - 1u)
