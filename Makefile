@@ -46,8 +46,9 @@ $(BUILD)/test_cpp: src/tests/test_cpp.cpp src/include/atto/actor.hpp $(STLIB)
 # Native actor images: hand-written ones that also misbehave. See
 # scripts/test-native-images.sh for images from the real compilers.
 IMAGES := $(BUILD)/images
-IMAGE_VARIANTS := v1=1 doubles=2 adds_field=3 renames=4 converts=5 rescales=6 frozen=7 \
-  bad_magic=20 bad_version=21 bad_flags=22 extra_slots=23 text_mail=24 bad_blocks=25
+IMAGE_VARIANTS := v1=1 doubles=2 adds_field=3 renames=4 converts=5 rescales=6 frozen=7 says_replies=8 says_silent=9 \
+  bad_magic=20 bad_version=21 bad_flags=22 extra_slots=23 text_mail=24 bad_blocks=25 \
+  short_traits=26 bad_traits=27
 IMAGE_CC = $(CC) -std=c11 -Wall -Wextra -Werror -fPIC -shared -Isrc/include
 ifeq ($(UNAME),Darwin)
   ALLOW_UNDEFINED = -undefined dynamic_lookup

@@ -89,6 +89,7 @@ static void test_loading(void) {
         {"missing", ATTO_E_INVALID_ARG}, {"bad_magic", ATTO_E_ABI_MISMATCH}, {"bad_version", ATTO_E_ABI_MISMATCH},
         {"bad_flags", ATTO_E_ABI_MISMATCH}, {"extra_slots", ATTO_E_ABI_MISMATCH}, {"bad_blocks", ATTO_E_ABI_MISMATCH},
         {"text_mail", ATTO_E_PROTOCOL}, {"unstubbed", ATTO_E_ABI_MISMATCH},
+        {"short_traits", ATTO_E_ABI_MISMATCH}, {"bad_traits", ATTO_E_ABI_MISMATCH},
     };
     for (size_t i = 0; i < sizeof refused / sizeof *refused; ++i) {
         atto_native_image *image = NULL;
@@ -267,6 +268,52 @@ static void test_attoabi(void) {
     atto_native_image_release(silent);
     atto_native_image_release(v1);
     atto_native_image_release(quiet_doubles);
+}
+
+/* An image that records whether its actor replies needs no file to say so, and
+ * a file that says otherwise does not describe it. */
+static void test_traits(void) {
+    char no[2048], yes[2048];
+    uint32_t n = read_abi("silent", no), at;
+    no[n] = 0;
+    const char *value = strstr(no, "\"replies\":false");
+    CHECK(value != NULL);
+    if (!value) return;
+    at = (uint32_t)(value - no) + (uint32_t)strlen("\"replies\":");
+    memcpy(yes, no, at);
+    memcpy(yes + at, "true", 4);
+    memcpy(yes + at + 4, no + at + 5, n - at - 5);
+
+    world w = begin();
+    atto_native_image *replies = load("says_replies"), *silent = load("says_silent"), *v1 = load("v1");
+    atto_actor_id a = 0, b = 0;
+    char json[1024];
+    uint32_t length;
+    int64_t reply = 0;
+    for (int described = 0; described < 2; ++described) {
+        EQ(atto_native_spawn(w.host, replies, "a", NULL, &a), ATTO_OK);
+        EQ(atto_actor_abi_json(w.sys, a, json, sizeof json, &length), ATTO_OK);
+        CHECK(strstr(json, "\"Reply\":\"i64\"") != NULL);
+        EQ(atto_native_spawn(w.host, silent, "b", &REPLIES, &b), ATTO_E_INVALID_ARG);
+        if (described) break;
+        EQ(atto_native_image_describe(replies, no, n), ATTO_E_ABI_MISMATCH);
+        EQ(atto_native_image_describe(silent, yes, n - 1), ATTO_E_ABI_MISMATCH);
+        EQ(atto_native_image_describe(replies, yes, n - 1), ATTO_OK);
+        EQ(atto_native_image_describe(silent, no, n), ATTO_OK);
+    }
+    /* New code that no longer replies, known from the image alone. */
+    atto_native_image *undescribed = load("says_silent");
+    atto_actor_id c = spawn(w, v1);
+    EQ(total(w, c, 5), 5);
+    EQ(atto_native_publish(w.host, c, undescribed), ATTO_OK);
+    EQ(ask(w, c, 5, &reply), ATTO_E_NO_REPLY);
+    EQ(atto_native_publish(w.host, c, replies), ATTO_OK);
+    EQ(total(w, c, 1), 11);
+    end(w);
+    atto_native_image_release(undescribed);
+    atto_native_image_release(replies);
+    atto_native_image_release(silent);
+    atto_native_image_release(v1);
 }
 
 static void test_messages_and_names(void) {
@@ -469,6 +516,7 @@ int main(int argc, char **argv) {
     test_loading();
     test_manifest();
     test_attoabi();
+    test_traits();
     test_messages_and_names();
     test_faults();
     test_publish();
