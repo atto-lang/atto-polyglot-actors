@@ -84,12 +84,20 @@ test-asan: $(IMAGES)/.built
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
 	  -Isrc/include src/tests/test_core.c src/actor.c -o $(BUILD)/test_core_asan -lpthread
 	$(BUILD)/test_core_asan
+	for slots in 4096u 4u; do \
+	  $(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -DREUSE_THRESHOLD=$$slots \
+	    -Isrc/include src/tests/test_upgrade_random.c src/actor.c -o $(BUILD)/test_upgrade_random_$$slots -lpthread && \
+	  $(BUILD)/test_upgrade_random_$$slots 0 1000 || exit 1; done
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
 	  -Isrc/include src/tests/test_native_image.c src/native_image.c src/actor.c -o $(BUILD)/test_native_image_asan $(LDLIBS) -lpthread
 	$(BUILD)/test_native_image_asan $(IMAGES)
 
-# Publishing new images while several threads pump turns.
+# Upgrading actors and publishing new images while several threads pump turns.
 test-tsan: $(IMAGES)/.built
+	for slots in 4096u 4u; do \
+	  $(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=thread -DREUSE_THRESHOLD=$$slots \
+	    -Isrc/include src/tests/test_upgrade_threads.c src/actor.c -o $(BUILD)/test_upgrade_threads_$$slots -lpthread && \
+	  $(BUILD)/test_upgrade_threads_$$slots 3 || exit 1; done
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=thread \
 	  -Isrc/include src/tests/test_native_image.c src/native_image.c src/actor.c -o $(BUILD)/test_native_image_tsan $(LDLIBS) -lpthread
 	$(BUILD)/test_native_image_tsan $(IMAGES)
