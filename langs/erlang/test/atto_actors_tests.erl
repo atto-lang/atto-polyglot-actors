@@ -100,6 +100,25 @@ hot_upgrade_with_rollback_test() ->
     ?assertEqual([rolled_back, upgraded], [K || {_, K, _} <- atto_actors:controls(Rt8)]),
     atto_actors:close(Rt8).
 
+old_mail_finishes_on_the_old_handler_test() ->
+    {A, Rt1} = atto_actors:spawn(atto_actors:new(), <<"a">>, counter_proto(), fun counter/1),
+    [atto_actors:send(Rt1, A, T, V) || {T, V} <- [{<<"Inc">>, 5}, {<<"Get">>, undefined}, {<<"Inc">>, 2}, {<<"Get">>, undefined}]],
+    V2 = atto_actors:protocol(#{receives => #{'Get' => unit}, sends => #{'Value' => f64}, state => 2,
+                                fields => #{count => {i64, 0}, half => {f64, 8}}}),
+    Rt2 = atto_actors:upgrade(Rt1, A, V2, fun(T) ->    % V2 cannot read Inc
+        case atto_actors:is_migration(T) of
+            true -> atto_actors:set_f64(T, half, atto_actors:get_i64(T, count) / 2);
+            false -> atto_actors:reply(T, <<"Value">>, atto_actors:get_f64(T, half))
+        end
+    end),
+    ?assertError({atto, protocol, _}, atto_actors:send(Rt2, A, <<"Inc">>, 1)),
+    {5, Rt3} = atto_actors:run(Rt2),
+    ?assertEqual(5, i64(atto_actors:recv(Rt3))),       % before the last Inc: old handler
+    {_, _, P} = atto_actors:recv(Rt3),
+    ?assertEqual(3.5, atto_actors:decode(<<"f64">>, P)), % behind it: new handler
+    ?assertEqual([upgraded], [K || {_, K, _} <- atto_actors:controls(Rt3)]),
+    atto_actors:close(Rt3).
+
 actor_description_test() ->
     Rt0 = atto_actors:new(),
     {A, Rt1} = atto_actors:spawn(Rt0, <<"counter">>, counter_proto(), fun counter/1),

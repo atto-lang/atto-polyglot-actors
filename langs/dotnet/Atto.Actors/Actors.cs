@@ -199,6 +199,7 @@ public sealed unsafe class Turn
         fixed (byte* tp = tb) fixed (byte* pp = Payload)
             AttoException.Check(Native.atto_turn_message(_s, t, tp, tl + 1, out tl, pp, pl, out pl), "turn_message");
         Type = Encoding.UTF8.GetString(tb, 0, (int)tl);
+        if (IsMigration) rt.BeginMigration(Self);
         Protocol = rt.ProtocolOf(Self);
     }
 
@@ -307,6 +308,7 @@ public sealed unsafe class Runtime : IDisposable
     internal readonly IntPtr Sys;
     private readonly Dictionary<ulong, (Action<Turn> Handler, Protocol Protocol)> _actors = new();
     private readonly Dictionary<ulong, (Action<Turn>, Protocol)> _previous = new();
+    private readonly Dictionary<ulong, (Action<Turn>, Protocol)> _pending = new(); // waits for its MIGRATE turn
     private readonly HashSet<ulong> _natives = new(); // compiled actors
     private IntPtr _nativeHost;                       // created with the first one
 
@@ -381,12 +383,21 @@ public sealed unsafe class Runtime : IDisposable
         GC.KeepAlive(image);
     }
 
+    /// <summary>Hot upgrade. The old handler first finishes mail that only the old protocol can read.
+    /// Then handler gets the MIGRATE turn and all later mail. Until then, a send that only one of the
+    /// two protocols can read throws.</summary>
     public void Upgrade(ulong actor, Protocol next, Action<Turn> handler)
     {
         if (_natives.Contains(actor)) throw new AttoException(Status.State, "Upgrade: use Publish for a native actor");
         AttoException.Check(Native.atto_actor_upgrade(Sys, actor, next.Ptr), "upgrade");
+        _pending[actor] = (handler, next);
+    }
+
+    internal void BeginMigration(ulong actor)
+    {
+        if (!_pending.Remove(actor, out var next)) return;
         _previous[actor] = _actors[actor];
-        _actors[actor] = (handler, next);
+        _actors[actor] = next;
     }
 
     public void Send(ulong to, string type, object? value = null) =>

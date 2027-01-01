@@ -184,6 +184,41 @@ func TestHotUpgradeWithRollback(t *testing.T) {
 	}
 }
 
+func TestOldMailFinishesOnTheOldHandler(t *testing.T) {
+	rt := newRT(t, 64<<20)
+	a, _ := rt.Spawn("a", counterProto(), counter, 65536)
+	rt.Send(a, "Inc", EncodeI64(5))
+	rt.Send(a, "Get", nil)
+	rt.Send(a, "Inc", EncodeI64(2))
+	rt.Send(a, "Get", nil)
+	v2 := MustProtocol(map[string]string{"Get": "unit"}, map[string]string{"Value": "f64"}, 2,
+		map[string]Field{"count": {"i64", 0}, "half": {"f64", 8}})
+	err := rt.Upgrade(a, v2, func(t *Turn) error { // v2 cannot read Inc
+		if t.IsMigration() {
+			c, _ := t.GetI64("count")
+			return t.SetF64("half", float64(c)/2)
+		}
+		v, _ := t.GetF64("half")
+		return t.Reply("Value", EncodeF64(v))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := status(rt.Send(a, "Inc", EncodeI64(1))); s != ProtocolErr {
+		t.Fatalf("only the old protocol reads Inc: %d", s)
+	}
+	rt.Run()
+	if m, _ := rt.Recv(); m == nil || DecodeI64(m.Payload) != 5 {
+		t.Fatalf("before the last Inc: %v", m)
+	}
+	if m, _ := rt.Recv(); m == nil || DecodeF64(m.Payload) != 3.5 {
+		t.Fatalf("behind it: %v", m)
+	}
+	if c := rt.Controls(); len(c) != 1 || c[0].Kind != ControlUpgraded {
+		t.Fatalf("controls %v", c)
+	}
+}
+
 func TestActorDescription(t *testing.T) {
 	rt := newRT(t, 64<<20)
 	a, _ := rt.Spawn("counter", counterProto(), counter, 65536)

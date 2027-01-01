@@ -34,6 +34,7 @@ public final class Turn {
             type = tb.getString(0);
             payload = pb.asSlice(0, pn).toArray(JAVA_BYTE);
         }
+        if (kind == 1) rt.beginMigration(self);
         protocol = rt.protocols.get(self);
     }
 

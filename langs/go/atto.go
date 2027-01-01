@@ -500,13 +500,14 @@ type Runtime struct {
 	mu       sync.Mutex
 	actors   map[ActorID]slot
 	previous map[ActorID]slot
+	pending  map[ActorID]slot // waits for its MIGRATE turn
 	native   nativeHost // runs compiled actors
 }
 
 func NewRuntime(substrate string, tenantBudget uint64) (*Runtime, error) {
 	c := cstr(substrate)
 	defer C.free(unsafe.Pointer(c))
-	rt := &Runtime{actors: map[ActorID]slot{}, previous: map[ActorID]slot{}}
+	rt := &Runtime{actors: map[ActorID]slot{}, previous: map[ActorID]slot{}, pending: map[ActorID]slot{}}
 	if err := check(C.atto_system_create(C.ATTO_ABI_MAJOR, c, C.uint64_t(tenantBudget), &rt.s), "system_create"); err != nil {
 		return nil, err
 	}
@@ -544,19 +545,20 @@ func (rt *Runtime) SpawnWithInit(name string, p *Protocol, h Handler, maxHeap ui
 	return ActorID(id), nil
 }
 
-// Upgrade: h receives the MIGRATE turn first; on failure the core restores the heap
-// and Run restores the previous handler/protocol.
+// Upgrade: the old handler first finishes mail that only the old protocol can read.
+// Then h receives the MIGRATE turn and all later mail. Until then, a send that only one
+// of the two protocols can read fails. If the MIGRATE turn fails, the core restores the
+// heap and Run restores the previous handler/protocol.
 func (rt *Runtime) Upgrade(id ActorID, p *Protocol, h Handler) error {
 	if rt.isNative(id) {
 		return &Error{State, "upgrade: use Publish for a native actor"}
 	}
+	rt.mu.Lock() // held over the call: another goroutine may take the MIGRATE turn at once
+	defer rt.mu.Unlock()
 	if err := check(C.atto_actor_upgrade(rt.s, C.atto_actor_id(id), p.raw), "upgrade"); err != nil {
 		return err
 	}
-	rt.mu.Lock()
-	rt.previous[id] = rt.actors[id]
-	rt.actors[id] = slot{h, p}
-	rt.mu.Unlock()
+	rt.pending[id] = slot{h, p}
 	return nil
 }
 
@@ -670,6 +672,11 @@ func (rt *Runtime) open(t C.atto_turn_id) (*Turn, error) {
 		return nil, err
 	}
 	rt.mu.Lock()
+	if next, ok := rt.pending[ActorID(self)]; ok && kind == 1 { // the MIGRATE turn
+		delete(rt.pending, ActorID(self))
+		rt.previous[ActorID(self)] = rt.actors[ActorID(self)]
+		rt.actors[ActorID(self)] = next
+	}
 	sl := rt.actors[ActorID(self)]
 	rt.mu.Unlock()
 	return &Turn{s: rt.s, t: t, rt: rt, proto: sl.p, Self: ActorID(self), Sender: ActorID(sender), Kind: int(kind),

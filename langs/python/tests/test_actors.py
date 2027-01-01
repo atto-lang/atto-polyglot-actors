@@ -131,6 +131,28 @@ class ActorTests(unittest.TestCase):
         kinds = [k for (_, k, _) in self.rt.controls()]
         self.assertEqual(kinds, [atto.CONTROL_ROLLED_BACK, atto.CONTROL_UPGRADED])
 
+    def test_old_mail_finishes_on_the_old_handler(self):
+        a = self.rt.spawn("a", atto.Protocol(**COUNTER), counter)
+        v2 = atto.Protocol(receives={"Get": "unit"}, sends={"Value": "f64"}, state_version=2,
+                           fields={"count": ("i64", 0), "half": ("f64", 8)})
+
+        def body(t):
+            if t.is_migration:
+                t.set_f64("half", t.get_i64("count") / 2)
+            else:
+                t.reply("Value", t.get_f64("half"))
+
+        for type_, value in (("Inc", 5), ("Get", None), ("Inc", 2), ("Get", None)):
+            self.rt.send(a, type_, value)
+        self.rt.upgrade(a, v2, body)  # v2 cannot read Inc
+        with self.assertRaises(atto.AttoError) as e:
+            self.rt.send(a, "Inc", 1)
+        self.assertEqual(e.exception.status, atto.ATTO_E_PROTOCOL)
+        self.rt.run()
+        self.assertEqual(atto.dec_i64(self.rt.recv()[2]), 5)  # before the last Inc: old handler
+        self.assertEqual(atto.dec_f64(self.rt.recv()[2]), 3.5)  # behind it: new handler
+        self.assertEqual([k for (_, k, _) in self.rt.controls()], [atto.CONTROL_UPGRADED])
+
     def test_actor_description(self):
         a = self.rt.spawn("counter", atto.Protocol(**COUNTER), counter)
         j = self.rt.abi_json(a)

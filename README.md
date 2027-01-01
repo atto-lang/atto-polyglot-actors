@@ -67,10 +67,11 @@ them all. So the core is the only implementation of the contract:
   ffi-boundary v1's "callbacks unsupported" rule.
 - **Wake tickets**: background work (threads, timers, I/O callbacks, BEAM
   processes) resumes an actor only by one-shot mail, never by touching its heap.
-- **Hot upgrade**: the next turn after `atto_actor_upgrade` is a MIGRATE turn,
-  which runs before any queued mail. Commit dead-letters mail the new protocol
-  can't accept. Failure restores the heap byte-for-byte, and the bindings also
-  restore the previous handler.
+- **Hot upgrade**: an upgrade never discards mail that only the old protocol can read.
+  The old handler runs queued mail up to the last such message. Then comes a
+  MIGRATE turn, and the new handler takes over. Meanwhile, a send that only one of the
+  two protocols can read returns an error. If the MIGRATE turn fails, the heap is
+  restored byte-for-byte, and the old handler and its mail stay.
 - **Actor description**: `atto_actor_abi_json` describes a running actor as JSON
   (substrate, guest language, quota, protocol, state schema, lifecycle). Its format
   is `atto-actor-host-v1`. An `.attoabi` file is something else: a compiler writes

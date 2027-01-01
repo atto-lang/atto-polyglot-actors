@@ -116,6 +116,29 @@ fn hot_upgrade_with_rollback() {
 }
 
 #[test]
+fn old_mail_finishes_on_the_old_handler() {
+    let mut rt = Runtime::new("native", 64 << 20).unwrap();
+    let a = rt.spawn("a", counter_proto(), 65536, counter).unwrap();
+    for (ty, v) in [("Inc", Value::I64(5)), ("Get", Value::Unit), ("Inc", Value::I64(2)), ("Get", Value::Unit)] {
+        rt.send(a, ty, v).unwrap();
+    }
+    let v2 = Protocol::new().unwrap().receives("Get", "unit").unwrap().sends("Value", "f64").unwrap()
+        .state(2).unwrap().field("count", "i64", 0).unwrap().field("half", "f64", 8).unwrap();
+    rt.upgrade(a, v2, |t| { // v2 cannot read Inc
+        if t.is_migration() { let c = t.get_i64("count")?; t.set_f64("half", c as f64 / 2.0)?; }
+        else { let v = t.get_f64("half")?; t.reply("Value", Value::F64(v))?; }
+        Ok(())
+    }).unwrap();
+    assert_eq!(rt.send(a, "Inc", Value::I64(1)).unwrap_err().status, status::PROTOCOL);
+    rt.run().unwrap();
+    assert_eq!(i64_of(&rt.recv().unwrap().unwrap()), 5); // before the last Inc: old handler
+    let m = rt.recv().unwrap().unwrap();
+    assert_eq!(Value::decode("f64", &m.payload).unwrap(), Value::F64(3.5)); // behind it: new handler
+    let kinds: Vec<i32> = rt.controls().iter().map(|c| c.kind).collect();
+    assert_eq!(kinds, vec![control::UPGRADED]);
+}
+
+#[test]
 fn actor_description() {
     let mut rt = Runtime::new("native", 64 << 20).unwrap();
     let a = rt.spawn("counter", counter_proto(), 65536, counter).unwrap();

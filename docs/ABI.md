@@ -43,7 +43,7 @@ See also the sibling repositories in the foreign-actor architecture:
 | 2 Turn scope | Heap and send calls need the live turn id; after `atto_turn_end` they fail with `ATTO_E_NOT_IN_TURN`. Background work resumes the actor only through `atto_wake` (`test_wake_tickets`, and a thread/goroutine/process wake in each binding). |
 | 3 Confinement, fail closed | Not provided. This host trusts its process. |
 | 4 No authority | Guests name no library, symbol or runtime; the supervisor (host program) creates the system and spawns actors. |
-| 5 Upgrade semantics | `atto_actor_upgrade` drains via a MIGRATE turn that runs before queued mail; a commit dead-letters unconvertible mail; a failure restores the heap byte-for-byte (`test_hot_upgrade`, §6.5). |
+| 5 Upgrade semantics | Mail that only the old protocol can read runs on it first, also if its sender's turn had not ended. Then a MIGRATE turn switches; a failure restores the heap byte-for-byte and keeps the mail. Meanwhile a send that only one protocol can read is refused: `ATTO_E_PROTOCOL` if the next one cannot, `ATTO_E_MAILBOX_FULL` if only the next one can (`test_hot_upgrade`, `test_upgrade_finishes_old_mail`, `test_upgrade_waits_for_staged_mail`, §6.5). **Gaps:** there is no deadline for the wait, and it does not include wake tickets: background work that the old code started can only report back with mail the next protocol reads. |
 
 ## Structured values, request/reply, lifecycle
 
@@ -68,7 +68,7 @@ binding's echo and lifecycle tests also cover these.
 host                       core                               binding (guest language)
 atto_send ───────────────► mailbox (checked: receives, payload)
                            atto_next_turn ──────────────────► turn id (actor now busy)
-                           (START first, then STOP/MIGRATE, then mail)
+                           (START first, then STOP, then old mail, MIGRATE, other mail)
                                                               atto_turn_info / atto_turn_message
                                                               atto_heap_* (copy-only)
                                                               atto_turn_send  → staged
@@ -83,7 +83,8 @@ atto_next_control ◄─────── FAILED / STOPPED / DEAD_LETTER / UPGR
 
 Several threads may call `atto_next_turn` at once. The core never gives one
 actor two concurrent turns (`test_concurrent_pumps`: 4 pumps, 8 actors,
-4000 increments, no lost updates).
+4000 increments, no lost updates). A `Runtime` of the C++ and .NET bindings is
+not synchronized: run its turns and call `upgrade` from one thread at a time.
 
 ## Buffer protocol
 

@@ -132,6 +132,7 @@ class Turn {
     const [st, self, sender, kind, type, payload] = native.turnOpen(rt._s, id);
     check(st, 'turnOpen');
     Object.assign(this, { self, sender, kind, type, payload });
+    if (this.isMigration) rt._beginMigration(self);
     this.proto = rt._protocols.get(self);
   }
   get isMigration() { return this.kind === 1; }
@@ -196,6 +197,7 @@ class Runtime {
     check(st, 'systemCreate');
     this._s = s;
     this._handlers = new Map(); this._protocols = new Map(); this._previous = new Map();
+    this._pending = new Map(); // actor -> [handler, protocol] that waits for its MIGRATE turn
     this._native = new Set(); // ids of compiled actors
   }
   close() { if (this._s) { native.systemDestroy(this._s); this._s = null; } }
@@ -225,11 +227,20 @@ class Runtime {
     if (!this._native.has(actor)) throw new AttoError(S.ATTO_E_NO_SUCH_ACTOR, 'publish: not a native actor');
     check(native.nativePublish(this._s, actor, image._p), 'publish');
   }
+  // Hot upgrade. The old handler first finishes mail that only the old protocol can read.
+  // Then handler gets the MIGRATE turn (turn.isMigration) and all later mail. Until then,
+  // a send that only one of the two protocols can read throws.
   upgrade(actor, protocol, handler) {
     if (this._native.has(actor)) throw new AttoError(S.ATTO_E_STATE, 'upgrade: use publish() for a native actor');
     check(native.actorUpgrade(this._s, actor, protocol._p), 'upgrade');
+    this._pending.set(actor, [handler, protocol]);
+  }
+  _beginMigration(actor) {
+    const next = this._pending.get(actor);
+    if (!next) return;
+    this._pending.delete(actor);
     this._previous.set(actor, [this._handlers.get(actor), this._protocols.get(actor)]);
-    this._handlers.set(actor, handler); this._protocols.set(actor, protocol);
+    this._handlers.set(actor, next[0]); this._protocols.set(actor, next[1]);
   }
   send(to, type, value) {
     const p = this._protocols.get(to);
