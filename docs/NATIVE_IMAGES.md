@@ -47,15 +47,17 @@ An image holds only hashes of its field names. Pass the `.attoabi` file its
 compiler wrote to `atto_native_image_describe` right after loading:
 
 - Actors show their real field names, also after a migration.
-- The host knows whether the actor replies. Without a `reply_type`, a reply is
-  named `Reply`. Naming one for an actor that never sends is refused.
-- If a later image's file says it no longer replies, asks settle as
+- The host knows whether the actor replies. Newer compilers record this in the
+  image too, so there the host knows it without the file. Without a
+  `reply_type`, a reply is named `Reply`. Naming one for an actor that never
+  sends is refused.
+- If a later image, or its file, says it no longer replies, asks settle as
   `ATTO_E_NO_REPLY`.
 
 The host compares the whole file with the loaded image and refuses any
-difference. The one thing it cannot check is `replies`, which an image does not
-record. The file has no names for the messages, so without your own they are
-`Message` and `Reply`.
+difference. Only an image from an older compiler does not record `replies`, so
+there the host believes the file. The file has no names for the messages, so
+without your own they are `Message` and `Reply`.
 
 The older state manifest (`--actor-state-manifest`) is accepted too. It gives the
 field names, but does not say whether the actor replies.
@@ -100,14 +102,14 @@ schedulers, so a slow actor does not block the BEAM's normal ones.
 | --- | --- |
 | field `i` | heap cell at offset `i * 8`; initialized once, during START; `val` fields are read-only |
 | panic, or any call the host refuses | the turn fails and the actor stops, even if the image ignores the refusal |
-| value from `self.send` | the reply, if the `.attoabi` says the actor sends or the caller gave a `reply_type` |
+| value from `self.send` | the reply, if the image or its `.attoabi` says the actor sends or the caller gave a `reply_type` |
 | new code, same state schema | used from the next turn |
 | new code, new state schema | one MIGRATE turn: written blocks first, then fields carried by name |
 | failed migration | old state and code stay, with a `ROLLED_BACK` notice |
 
-An image returns 0 both for "sent 0" and "sent nothing". Without an `.attoabi`
-file or a `reply_type`, an ask settles as `ATTO_E_NO_REPLY` instead of a made-up
-zero.
+An image returns 0 both for "sent 0" and "sent nothing". If neither the image
+nor an `.attoabi` file says which, and there is no `reply_type`, an ask settles
+as `ATTO_E_NO_REPLY` instead of a made-up zero.
 
 ## Limits
 

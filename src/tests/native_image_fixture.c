@@ -24,12 +24,16 @@
 #define CONVERTS    5
 #define RESCALES    6
 #define FROZEN      7
+#define SAYS_REPLIES 8   /* a longer traits table, as a later compiler may write */
+#define SAYS_SILENT 9
 #define BAD_MAGIC   20
 #define BAD_VERSION 21
 #define BAD_FLAGS   22
 #define EXTRA_SLOTS 23
 #define TEXT_MAIL   24
 #define BAD_BLOCKS  25
+#define SHORT_TRAITS 26
+#define BAD_TRAITS  27
 #ifndef IMAGE
 #error "define IMAGE"
 #endif
@@ -64,6 +68,15 @@ EXPORT const uint64_t atto_actor_Counter_abi_v1[8] = {
     FIELDS + (IMAGE == EXTRA_SLOTS),
 };
 EXPORT const uint64_t atto_actor_Counter_fields_v1[] = {FIELDS, TABLE};
+#if IMAGE == SAYS_REPLIES
+EXPORT const uint64_t atto_actor_Counter_traits_v1[] = {24, 1, 99};
+#elif IMAGE == SAYS_SILENT
+EXPORT const uint64_t atto_actor_Counter_traits_v1[] = {16, 0};
+#elif IMAGE == SHORT_TRAITS
+EXPORT const uint64_t atto_actor_Counter_traits_v1[] = {8};
+#elif IMAGE == BAD_TRAITS
+EXPORT const uint64_t atto_actor_Counter_traits_v1[] = {16, 2};
+#endif
 
 #if IMAGE == CONVERTS || IMAGE == RESCALES || IMAGE == BAD_BLOCKS
 struct block { uint64_t reverse, count; const uint64_t *fields; int (*run)(void *, const int64_t *, uint64_t, int64_t *, uint64_t); };

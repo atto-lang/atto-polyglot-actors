@@ -81,8 +81,8 @@ ATTO_API void        atto_native_image_release(atto_native_image *image);
  *
  * Call it once, right after loading. ATTO_E_ABI_MISMATCH if the text does not
  * describe this image exactly; the image then stays usable without it. All of
- * the text is checked against the image except "replies", which an image does
- * not record.
+ * the text is checked against the image. Only an image from before the traits
+ * table does not record "replies", so there the file is believed.
  */
 ATTO_API atto_status atto_native_image_describe(atto_native_image *image, const char *text, uint32_t length);
 
@@ -94,11 +94,11 @@ ATTO_API void        atto_native_host_destroy(atto_native_host *host);
  * An image holds hashes, not names, so the caller supplies the names other
  * actors and the actor description should see.
  *
- * reply_type: an image returns 0 both for "sent 0" and "sent nothing". If it was
- * described with an .attoabi file, the host knows which: NULL means "Reply" when
- * the actor replies, and naming a reply for one that does not is
- * ATTO_E_INVALID_ARG. Otherwise the caller has to say: NULL means that the actor
- * never sends, and an ask settles as ATTO_E_NO_REPLY.
+ * reply_type: an image returns 0 both for "sent 0" and "sent nothing". If it has
+ * a traits table, or was described with an .attoabi file, the host knows which:
+ * NULL means "Reply" when the actor replies, and naming a reply for one that does
+ * not is ATTO_E_INVALID_ARG. Otherwise the caller has to say: NULL means that the
+ * actor never sends, and an ask settles as ATTO_E_NO_REPLY.
  */
 typedef struct atto_native_options {
     uint32_t size;                   /* sizeof(atto_native_options) */

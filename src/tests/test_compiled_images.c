@@ -14,22 +14,27 @@ static int loaded_count;
 
 #define NEED(c) do { if (!(c)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
 
-static atto_native_image *load(const char *dir, const char *name) {
+static atto_native_image *load_only(const char *dir, const char *name) {
     char path[1024];
     atto_native_image *image = NULL;
     snprintf(path, sizeof path, "%s/%s.image", dir, name);
     atto_status st = atto_native_image_load(path, NULL, "Counter", &image);
     if (st != ATTO_OK) { fprintf(stderr, "%s: %s\n", path, atto_status_name(st)); exit(1); }
+    NEED(loaded_count < 16);
+    return loaded[loaded_count++] = image;
+}
+static atto_native_image *load(const char *dir, const char *name) {
     /* Each image comes with both files its compiler wrote. Use them in turn. */
-    char manifest[4096];
-    snprintf(path, sizeof path, "%s/%s.%s", dir, name, loaded_count % 2 ? "manifest" : "attoabi");
+    char path[1024], manifest[4096];
+    const int use_manifest = loaded_count % 2;
+    atto_native_image *image = load_only(dir, name);
+    snprintf(path, sizeof path, "%s/%s.%s", dir, name, use_manifest ? "manifest" : "attoabi");
     FILE *f = fopen(path, "r");
     NEED(f != NULL);
     size_t n = fread(manifest, 1, sizeof manifest, f);
     fclose(f);
     NEED(atto_native_image_describe(image, manifest, (uint32_t)n) == ATTO_OK);
-    NEED(loaded_count < 16);
-    return loaded[loaded_count++] = image;
+    return image;
 }
 static atto_actor_id spawn(atto_native_image *image) {
     const atto_native_options o = {.size = sizeof o, .message_type = "Add", .reply_type = "Total"};
@@ -108,6 +113,12 @@ int main(int argc, char **argv) {
     (void)total(upgraded, 0);
     int32_t state;
     NEED(atto_actor_state(sys, upgraded, &state) == ATTO_OK && state == ATTO_ACTOR_RUNNING);
+
+    /* The image alone says that its actor replies: no file, no reply_type. */
+    atto_actor_id alone = 0;
+    const atto_native_options bare = {.size = sizeof bare, .message_type = "Add"};
+    NEED(atto_native_spawn(host, load_only(upgrade, "counter-v1"), "counter", &bare, &alone) == ATTO_OK);
+    NEED(total(alone, 5) == 5);
 
     /* Both compilers check arithmetic. */
     atto_actor_id d = spawn(v1);

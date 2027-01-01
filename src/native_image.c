@@ -48,7 +48,7 @@ struct atto_native_image {
     message_fn message;
     char *type;
     char *names[MAX_FIELDS];    /* from atto_native_image_describe: all set, or all NULL */
-    int replies;                /* 1 or 0 from an .attoabi file, -1 if nobody said */
+    int replies;                /* 1 or 0 from the image or an .attoabi file, -1 if nobody said */
 };
 
 static uint64_t fnv1a64(const char *s) {
@@ -261,6 +261,13 @@ static atto_status inspect(void *library, const char *type, atto_native_image *i
         if (f->type != 0 || f->writable > 1 || f->has_constant > 1) return ATTO_E_ABI_MISMATCH;
         for (uint64_t j = 0; j < i; ++j) if (image->fields[j].name == f->name) return ATTO_E_ABI_MISMATCH;
     }
+    /* Optional, and absent from older images: size in bytes, then whether the
+     * actor replies. A longer table has traits this host does not know. */
+    const uint64_t *traits = symbol(library, "atto_actor_%s_traits_v1", type);
+    if (traits) {
+        if (traits[0] < 2 * sizeof *traits || traits[0] % sizeof *traits || traits[1] > 1) return ATTO_E_ABI_MISMATCH;
+        image->replies = (int)traits[1];
+    }
     image->blocks = symbol(library, "atto_actor_%s_migrations_v1", type);
     if (!blocks_ok(image->blocks)) return ATTO_E_ABI_MISMATCH;
 
@@ -359,7 +366,7 @@ static atto_status read_manifest(const atto_native_image *image, const char *tex
 
 /* The compilers write one exact text for an image, so there is nothing to
  * parse: rebuild it from the image and compare. Only the names behind the
- * hashes and "replies" are taken from the file. */
+ * hashes are taken from the file, and "replies" if the image does not say. */
 typedef struct { const char *at, *end; } reader;
 
 static int eat(reader *r, const char *format, ...) {
@@ -429,9 +436,10 @@ atto_status atto_native_image_describe(atto_native_image *image, const char *tex
     int replies = -1;
     atto_status st = length && *text == '{' ? read_attoabi(image, text, text + length, names, &replies)
                                             : read_manifest(image, text, text + length, names);
+    if (st == ATTO_OK && replies >= 0 && image->replies >= 0 && replies != image->replies) st = ATTO_E_ABI_MISMATCH;
     if (st == ATTO_OK) {
         memcpy(image->names, names, sizeof names);
-        image->replies = replies;
+        if (replies >= 0) image->replies = replies;
     } else {
         for (uint64_t i = 0; i < image->abi.field_count; ++i) free(names[i]);
     }
