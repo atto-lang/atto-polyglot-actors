@@ -116,7 +116,7 @@ fn hot_upgrade_with_rollback() {
 }
 
 #[test]
-fn attoabi_descriptor() {
+fn actor_description() {
     let mut rt = Runtime::new("native", 64 << 20).unwrap();
     let a = rt.spawn("counter", counter_proto(), 65536, counter).unwrap();
     let j = rt.abi_json(a).unwrap();

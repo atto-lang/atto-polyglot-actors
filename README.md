@@ -71,9 +71,10 @@ them all. So the core is the only implementation of the contract:
   which runs before any queued mail. Commit dead-letters mail the new protocol
   can't accept. Failure restores the heap byte-for-byte, and the bindings also
   restore the previous handler.
-- **`.attoabi`**: `atto_actor_abi_json` emits the machine-readable descriptor
-  with the language-host profile (substrate, guest language, quota, protocol,
-  state schema, lifecycle).
+- **Actor description**: `atto_actor_abi_json` describes a running actor as JSON
+  (substrate, guest language, quota, protocol, state schema, lifecycle). Its format
+  is `atto-actor-host-v1`. An `.attoabi` file is something else: a compiler writes
+  it for a [native image](docs/NATIVE_IMAGES.md).
 - **Structured values**: the `"value"` payload kind carries nil, bool, i64,
   f64, string, bytes, list, map and actor references in one canonical,
   length-prefixed encoding. The core validates every byte: depth limit, UTF-8,
@@ -138,7 +139,7 @@ live. See [docs/NATIVE_IMAGES.md](docs/NATIVE_IMAGES.md).
 Each binding runs the same conformance scenario: round trip, heap isolation at
 the same offset, neutral-type negatives, guest fault containment with refund,
 admission denial, a wake ticket from another thread/goroutine/process, hot
-upgrade with rollback, the `.attoabi` descriptor, PR #1's echo actor over `call()`
+upgrade with rollback, the actor description, PR #1's echo actor over `call()`
 with nested structured values (plus no-reply and malformed-value negatives),
 and START/STOP lifecycle turns.
 
@@ -167,7 +168,7 @@ hot-swaps every pairing of the two in C, and runs each compiler's images from Py
 What this does **not** claim: confinement of the embedded runtimes themselves
 (spec §2 rule 3: CPython/V8/JVM memory is not charged to `maxHeapBytes`; only
 actor heap state and ticket charges are), certification of any atto backend, or
-cross-backend `.attoabi` byte parity. See [docs/ABI.md](docs/ABI.md#gaps).
+cross-backend parity of the actor description. See [docs/ABI.md](docs/ABI.md#gaps).
 
 ### Console host demos
 

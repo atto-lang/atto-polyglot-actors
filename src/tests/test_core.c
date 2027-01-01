@@ -368,6 +368,8 @@ static void test_abi_json_and_scalars(void) {
     EQ(atto_actor_abi_json(s, c, NULL, 0, &len), ATTO_E_BUFFER);
     char *buf = (char *)malloc(len + 1);
     EQ(atto_actor_abi_json(s, c, buf, len + 1, &len), ATTO_OK);
+    CHECK(strncmp(buf, "{\"format\":\"atto-actor-host-v1\",", 31) == 0);
+    CHECK(strstr(buf, "attoabi") == NULL); /* that name belongs to the compilers' files */
     CHECK(strstr(buf, "\"profile\":\"language-host\"") != NULL);
     CHECK(strstr(buf, "\"substrate\":\"native\"") != NULL);
     CHECK(strstr(buf, "\"max_heap_bytes\":\"4096\"") != NULL);

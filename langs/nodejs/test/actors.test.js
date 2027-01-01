@@ -96,7 +96,7 @@ test('hot upgrade with rollback', () => {
   rt.close();
 });
 
-test('.attoabi descriptor', () => {
+test('actor description', () => {
   const rt = new Runtime();
   const a = rt.spawn('counter', new Protocol(COUNTER), counter);
   const j = JSON.parse(rt.abiJson(a));

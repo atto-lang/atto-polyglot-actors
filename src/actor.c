@@ -839,7 +839,7 @@ out:
     return st;
 }
 
-/* ------------------------------------------------------------------ .attoabi */
+/* -------------------------------------------------------------- description */
 
 typedef struct { char *p; uint32_t n, cap; int oom; } sbuf;
 
@@ -889,7 +889,7 @@ atto_status atto_actor_abi_json(atto_system *sys, atto_actor_id id, char *buf, u
     sbuf b = {0};
     actor_t *a = actor_lookup(sys, id, &st, 0);
     if (!a) goto out;
-    sb_put(&b, "{\"attoabi\":1,\"abi_version\":");
+    sb_put(&b, "{\"format\":\"atto-actor-host-v1\",\"abi_version\":");
     sb_str(&b, "1.0");
     sb_put(&b, ",\"profile\":\"language-host\",\"substrate\":"); sb_str(&b, sys->substrate);
     sb_put(&b, ",\"guest_language\":"); sb_str(&b, a->lang);

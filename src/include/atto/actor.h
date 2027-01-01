@@ -121,7 +121,7 @@ typedef uint64_t atto_ask_id;
  * abi_major must be ATTO_ABI_MAJOR as the caller was compiled; a mismatch is
  * rejected before anything is created. substrate names the language-host
  * substrate (e.g. "native", "cpython", "node", "jvm", "beam"); it is recorded
- * in the .attoabi descriptor and confers no authority. tenant_budget_bytes is
+ * in the actor description and confers no authority. tenant_budget_bytes is
  * the aggregate heap budget every actor's maxHeapBytes is reserved against.
  */
 ATTO_API atto_status atto_system_create(uint32_t abi_major, const char *substrate,
@@ -214,9 +214,9 @@ ATTO_API atto_status atto_actor_state(atto_system *sys, atto_actor_id actor, int
  */
 ATTO_API atto_status atto_actor_upgrade(atto_system *sys, atto_actor_id actor, const atto_protocol *next);
 /*
- * Machine-readable .attoabi descriptor (JSON) with the language-host profile:
- * substrate, guest language, quota, protocol and state schema. u64 values are
- * decimal strings. On ATTO_E_BUFFER, *len is the required size excluding NUL.
+ * Describes a running actor as JSON, format "atto-actor-host-v1": substrate,
+ * guest language, quota, protocol and state schema. This is not the .attoabi file
+ * a compiler writes for a native image. u64 values are decimal strings. On ATTO_E_BUFFER, *len is the required size excluding NUL.
  */
 ATTO_API atto_status atto_actor_abi_json(atto_system *sys, atto_actor_id actor,
                                          char *buf, uint32_t cap, uint32_t *len);

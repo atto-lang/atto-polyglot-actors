@@ -184,7 +184,7 @@ func TestHotUpgradeWithRollback(t *testing.T) {
 	}
 }
 
-func TestAttoabiDescriptor(t *testing.T) {
+func TestActorDescription(t *testing.T) {
 	rt := newRT(t, 64<<20)
 	a, _ := rt.Spawn("counter", counterProto(), counter, 65536)
 	j, err := rt.AbiJSON(a)

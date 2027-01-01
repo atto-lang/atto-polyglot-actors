@@ -118,7 +118,7 @@ class AttoActorsTest < Minitest::Test
     assert_equal [A::CONTROL[:rolled_back], A::CONTROL[:upgraded]], @rt.controls.map { |c| c[1] }
   end
 
-  def test_abi_descriptor
+  def test_actor_description
     a = @rt.spawn("counter", A::Protocol.new(**COUNTER), &counter)
     j = @rt.abi_json(a)
     assert_includes j, '"substrate":"cruby"'

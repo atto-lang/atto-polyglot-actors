@@ -32,7 +32,7 @@ See also the sibling repositories in the foreign-actor architecture:
 | 4.1 Protocol in the neutral type contract | `atto_protocol_receives/sends`; checked by `atto_send`, `atto_turn_send`, `atto_wake` | `test_protocol_and_payload`; `neutral_type_contract` in every binding |
 | 4.2 State in the actor heap at declared offsets | `atto_protocol_field`, `atto_heap_*` | `test_heap_isolation` (§6.1: two actors, same offset, own values) |
 | 4.3 Registration and capabilities through the runtime | `atto_actor_spawn` (admission against tenant budget); ids minted only by the core | `test_admission_budget_scope` (§6.3) |
-| 4.4 Machine-readable ABI export | `atto_actor_abi_json` (`.attoabi` with language-host profile, spec §5.3) | `test_abi_json_and_scalars`; `attoabi_descriptor` per binding |
+| 4.4 Machine-readable ABI export | `atto_actor_abi_json` (JSON, format `atto-actor-host-v1`, for spec §5.3) | `test_abi_json_and_scalars`; `actor_description` per binding |
 | 4.5 Same conformance as Atto-source actors | the per-binding conformance suites | `make test-langs`, CI matrix |
 
 ## Spec §2: embedded language runtimes
@@ -101,5 +101,5 @@ These are deliberately out of scope for this candidate and must not be read as s
 3. **No free/compaction in the heap**: `atto_heap_alloc` is a bump allocator. Freed space is reclaimed only on retirement.
 4. **`utf8` validation only**: the core does not parse JSON carried inside `utf8`; use the `value` kind for structured data.
 5. **One mutex per system**: correct, not scalable. Sharding comes later.
-6. **No cross-backend `.attoabi` parity claim**: the descriptor's shape is this repo's proposal for spec §5.3.
+6. **No cross-backend parity claim** for the actor description: its shape is this repo's proposal for spec §5.3. It is not an `.attoabi` file, which a compiler writes for a native image.
 7. **Asks are host-initiated**: actor-to-actor asks are not in this revision. Actors use plain sends and reply-by-sender.
