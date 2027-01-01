@@ -20,10 +20,12 @@ It is a reference host, not conformance certification of any atto backend.
 
 ```
 atto-polyglot-actors/
-├── src/                      # the native core: one C11 file, no dependencies
+├── src/                      # the native core: C11, no dependencies
 │   ├── include/atto/actor.h  #   the C ABI every binding links against
 │   ├── include/atto/actor.hpp#   header-only C++17 RAII layer
-│   ├── actor.c
+│   ├── actor.c               #   actors, heaps and mailboxes
+│   ├── native_image.c        #   runs compiled Atto actors
+│   ├── native_image_stub.c   #   linked into each compiled actor
 │   └── tests/                #   C + C++ conformance suites (also run under ASan/UBSan)
 ├── langs/
 │   ├── python/   ctypes                     (no compile step)
@@ -36,7 +38,8 @@ atto-polyglot-actors/
 │   ├── erlang/   NIF                        (c_src/atto_actors_nif.c)
 │   └── go/       cgo                        (compiles the core in-package)
 ├── docs/ABI.md               # the contract, clause by clause
-└── scripts/                  # test-langs.sh, check-ffi-headers.sh
+├── docs/NATIVE_IMAGES.md     # compiled Atto actors
+└── scripts/                  # test-langs.sh, test-native-images.sh, check-ffi-headers.sh
 ```
 
 ## Why a C core under everything
@@ -68,9 +71,10 @@ them all. So the core is the only implementation of the contract:
   which runs before any queued mail. Commit dead-letters mail the new protocol
   can't accept. Failure restores the heap byte-for-byte, and the bindings also
   restore the previous handler.
-- **`.attoabi`**: `atto_actor_abi_json` emits the machine-readable descriptor
-  with the language-host profile (substrate, guest language, quota, protocol,
-  state schema, lifecycle).
+- **Actor description**: `atto_actor_abi_json` describes a running actor as JSON
+  (substrate, guest language, quota, protocol, state schema, lifecycle). Its format
+  is `atto-actor-host-v1`. An `.attoabi` file is something else: a compiler writes
+  it for a [native image](docs/NATIVE_IMAGES.md).
 - **Structured values**: the `"value"` payload kind carries nil, bool, i64,
   f64, string, bytes, list, map and actor references in one canonical,
   length-prefixed encoding. The core validates every byte: depth limit, UTF-8,
@@ -135,27 +139,36 @@ live. See [docs/NATIVE_IMAGES.md](docs/NATIVE_IMAGES.md).
 Each binding runs the same conformance scenario: round trip, heap isolation at
 the same offset, neutral-type negatives, guest fault containment with refund,
 admission denial, a wake ticket from another thread/goroutine/process, hot
-upgrade with rollback, the `.attoabi` descriptor, PR #1's echo actor over `call()`
+upgrade with rollback, the actor description, PR #1's echo actor over `call()`
 with nested structured values (plus no-reply and malformed-value negatives),
 and START/STOP lifecycle turns.
 
-| Binding | Mechanism | Verified locally | CI |
-| --- | --- | --- | --- |
-| C / C++ | direct | yes (4219 checks, `-Werror`, ASan/UBSan, CMake) | ubuntu + macos |
-| Python | ctypes | yes (3.9, 9/9) | 3.12 |
-| Node.js | N-API | yes (24, 9/9) | 22 |
-| Ruby | Fiddle | yes (2.6, 9/9) | 3.3 |
-| Java | FFM | yes (25, 23/23) | 25 |
-| Rust | extern "C" | yes (1.100, 9/9) | stable |
-| .NET | LibraryImport | yes (net11, 24/24) | net8 |
-| PHP | ext-ffi | **not yet run** | 8.3 |
-| Erlang | NIF | **not yet run** | OTP 27 |
-| Go | cgo | **not yet run** | 1.22 |
+Each binding also loads, runs and upgrades native actor images. Those tests use
+small images written by hand in C.
+
+CI runs every suite below on each pull request and each push to `main`. A missing
+toolchain fails the job instead of skipping it.
+
+| Binding | Mechanism | CI |
+| --- | --- | --- |
+| C / C++ | direct | Ubuntu and macOS, with `-Werror`, ASan, UBSan and CMake; TSan for native images on Ubuntu |
+| Python | ctypes | Ubuntu, 3.12 |
+| Node.js | N-API | Ubuntu, 22 |
+| Ruby | Fiddle | Ubuntu, 3.3 |
+| Java | FFM | Ubuntu, 25 |
+| Rust | extern "C" | Ubuntu, stable |
+| .NET | LibraryImport | Ubuntu, 8 |
+| PHP | ext-ffi | Ubuntu, 8.3 |
+| Erlang | NIF | Ubuntu, OTP 27 |
+| Go | cgo | Ubuntu, 1.22 |
+
+A separate workflow builds actors with the LLVM and Cranelift compilers. It
+hot-swaps every pairing of the two in C, and runs each compiler's images from Python.
 
 What this does **not** claim: confinement of the embedded runtimes themselves
 (spec §2 rule 3: CPython/V8/JVM memory is not charged to `maxHeapBytes`; only
 actor heap state and ticket charges are), certification of any atto backend, or
-cross-backend `.attoabi` byte parity. See [docs/ABI.md](docs/ABI.md#gaps).
+cross-backend parity of the actor description. See [docs/ABI.md](docs/ABI.md#gaps).
 
 ### Console host demos
 

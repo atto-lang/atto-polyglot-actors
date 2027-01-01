@@ -105,7 +105,7 @@ $rt->close();
 
 $rt = new Runtime();
 $j = $rt->abiJson($rt->spawn('counter', counterProto(), $counter));
-check(str_contains($j, '"substrate":"zend"') && str_contains($j, '"guest_language":"php"'), 'attoabi');
+check(str_contains($j, '"substrate":"zend"') && str_contains($j, '"guest_language":"php"'), 'actor description');
 $rt->close();
 
 // ---- merged from PR #1: echo over request/reply with structured values, lifecycle ----
