@@ -131,7 +131,7 @@ class ActorTests(unittest.TestCase):
         kinds = [k for (_, k, _) in self.rt.controls()]
         self.assertEqual(kinds, [atto.CONTROL_ROLLED_BACK, atto.CONTROL_UPGRADED])
 
-    def test_abi_descriptor(self):
+    def test_actor_description(self):
         a = self.rt.spawn("counter", atto.Protocol(**COUNTER), counter)
         j = self.rt.abi_json(a)
         self.assertIn('"substrate":"cpython"', j)

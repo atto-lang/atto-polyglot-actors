@@ -100,7 +100,7 @@ hot_upgrade_with_rollback_test() ->
     ?assertEqual([rolled_back, upgraded], [K || {_, K, _} <- atto_actors:controls(Rt8)]),
     atto_actors:close(Rt8).
 
-attoabi_descriptor_test() ->
+actor_description_test() ->
     Rt0 = atto_actors:new(),
     {A, Rt1} = atto_actors:spawn(Rt0, <<"counter">>, counter_proto(), fun counter/1),
     J = atto_actors:abi_json(Rt1, A),

@@ -111,7 +111,7 @@ public final class ActorsTest {
 
         try (Runtime rt = new Runtime()) {
             String j = rt.abiJson(rt.spawn("counter", counterProto(), COUNTER));
-            check(j.contains("\"substrate\":\"jvm\"") && j.contains("\"guest_language\":\"java\""), "attoabi");
+            check(j.contains("\"substrate\":\"jvm\"") && j.contains("\"guest_language\":\"java\""), "actor description");
         }
 
         // ---- merged from PR #1: echo over request/reply with structured values, lifecycle ----

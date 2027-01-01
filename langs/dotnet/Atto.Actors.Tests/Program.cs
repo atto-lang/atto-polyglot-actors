@@ -106,7 +106,7 @@ using (var rt = new Runtime())
 using (var rt = new Runtime())
 {
     var j = rt.AbiJson(rt.Spawn("counter", CounterProto(), Counter, language: "fsharp"));
-    Check(j.Contains("\"substrate\":\"clr\"") && j.Contains("\"guest_language\":\"fsharp\""), "attoabi");
+    Check(j.Contains("\"substrate\":\"clr\"") && j.Contains("\"guest_language\":\"fsharp\""), "actor description");
 }
 
 // ---- merged from PR #1: echo over request/reply with structured values, lifecycle ----

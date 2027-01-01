@@ -92,7 +92,7 @@ ATTO_API void        atto_native_host_destroy(atto_native_host *host);
 
 /*
  * An image holds hashes, not names, so the caller supplies the names other
- * actors and the .attoabi descriptor should see.
+ * actors and the actor description should see.
  *
  * reply_type: an image returns 0 both for "sent 0" and "sent nothing". If it was
  * described with an .attoabi file, the host knows which: NULL means "Reply" when
