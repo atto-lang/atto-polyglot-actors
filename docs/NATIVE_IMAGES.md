@@ -112,4 +112,6 @@ an ask settles as `ATTO_E_NO_REPLY` instead of a made-up zero.
 `make test`, `make test-asan` and `make test-tsan` use hand-written images that
 also misbehave on purpose. `scripts/test-native-images.sh` needs both compilers.
 It builds the same actors with each and runs every pairing of running image and
-upgrade. CI does not run that script yet.
+upgrade. CI here does not run it. atto-source.cranelift's
+`native-actor-image-cross-compiler.yml` does, against a pinned commit of this
+repository. To test a newer one, start that workflow by hand with `polyglot_ref`.
