@@ -26,6 +26,8 @@
 #define FROZEN      7
 #define SAYS_REPLIES 8   /* a longer traits table, as a later compiler may write */
 #define SAYS_SILENT 9
+#define REPLIES_CONVERTS   10  /* CONVERTS, and says that it replies */
+#define REPLIES_SAME_STATE 11  /* V1, with blocks that must not run, and says that it replies */
 #define BAD_MAGIC   20
 #define BAD_VERSION 21
 #define BAD_FLAGS   22
@@ -43,7 +45,7 @@
 #  define FIELDS 2
 #  define STATE STATE_SEEN
 #  define TABLE FIELD(NAME_TOTAL, 1, 0), FIELD(NAME_SEEN, 1, 5)
-#elif IMAGE == RENAMES || IMAGE == CONVERTS || IMAGE == BAD_BLOCKS
+#elif IMAGE == RENAMES || IMAGE == CONVERTS || IMAGE == BAD_BLOCKS || IMAGE == REPLIES_CONVERTS
 #  define FIELDS 1
 #  define STATE STATE_SUM
 #  define TABLE FIELD(NAME_SUM, 1, 0)
@@ -70,6 +72,8 @@ EXPORT const uint64_t atto_actor_Counter_abi_v1[8] = {
 EXPORT const uint64_t atto_actor_Counter_fields_v1[] = {FIELDS, TABLE};
 #if IMAGE == SAYS_REPLIES
 EXPORT const uint64_t atto_actor_Counter_traits_v1[] = {24, 1, 99};
+#elif IMAGE == REPLIES_CONVERTS || IMAGE == REPLIES_SAME_STATE
+EXPORT const uint64_t atto_actor_Counter_traits_v1[] = {16, 1};
 #elif IMAGE == SAYS_SILENT
 EXPORT const uint64_t atto_actor_Counter_traits_v1[] = {16, 0};
 #elif IMAGE == SHORT_TRAITS
@@ -78,7 +82,7 @@ EXPORT const uint64_t atto_actor_Counter_traits_v1[] = {8};
 EXPORT const uint64_t atto_actor_Counter_traits_v1[] = {16, 2};
 #endif
 
-#if IMAGE == CONVERTS || IMAGE == RESCALES || IMAGE == BAD_BLOCKS
+#if IMAGE == CONVERTS || IMAGE == RESCALES || IMAGE == BAD_BLOCKS || IMAGE == REPLIES_CONVERTS || IMAGE == REPLIES_SAME_STATE
 struct block { uint64_t reverse, count; const uint64_t *fields; int (*run)(void *, const int64_t *, uint64_t, int64_t *, uint64_t); };
 static const uint64_t header[] = {NAME_TOTAL, IMAGE == BAD_BLOCKS ? 9 : 0};
 static int upgrade(void *context, const int64_t *old, uint64_t olds, int64_t *new, uint64_t news) {

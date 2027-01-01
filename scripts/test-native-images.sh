@@ -19,11 +19,13 @@ fail() { echo "NATIVE_IMAGES_FAIL: $*" >&2; exit 1; }
 settle() { local pid; for pid in "$@"; do wait "$pid" || fail "a parallel step failed"; done; }
 
 mkdir "$work/src" "$work/llvm" "$work/cranelift"
-versions=(counter-v1 counter-v2 counter-v4-schema counter-v5-renamed v1 v2 v4-may-fail v5-on-start)
+versions=(counter-silent counter-v1 counter-v2 counter-v4-schema counter-v5-renamed v1 v2 v4-may-fail v5-on-start)
 build() {
-  local from="$cranelift_root/tests/fixtures/native-actor-image/$1.atto" compiler
-  [ -f "$from" ] || from="$llvm/tests/fixtures/atto-actor-migration/$1.atto"
-  grep -v '^//' "$from" >"$work/src/$1.atto"   # Cranelift's actor profile has no comments
+  local file="$1" drop='^//' compiler   # Cranelift's actor profile has no comments
+  [ "$1" != counter-silent ] || { file=counter-v1; drop='^//|self\.send'; }
+  local from="$cranelift_root/tests/fixtures/native-actor-image/$file.atto"
+  [ -f "$from" ] || from="$llvm/tests/fixtures/atto-actor-migration/$file.atto"
+  grep -vE "$drop" "$from" >"$work/src/$1.atto"
   "$llvmc" --target=host "--actor-state-manifest=$work/llvm/$1.manifest" "--actor-abi=$work/llvm/$1.attoabi" \
     "$work/src/$1.atto" >"$work/$1.ll"
   "$clang" -O2 -fPIC -Wno-override-module -c -x ir "$work/$1.ll" -o "$work/llvm/$1.o"

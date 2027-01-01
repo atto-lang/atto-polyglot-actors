@@ -53,8 +53,8 @@ compiler wrote to `atto_native_image_describe` right after loading:
   sends is refused.
 - If a later image, or its file, says it no longer replies, asks settle as
   `ATTO_E_NO_REPLY`.
-- An actor spawned without a reply never gets one, even if a later image
-  replies. Spawn a new actor for that.
+- If a later image is the first that replies, the actor starts to reply, with
+  the name `Reply`. Asks already in its mailbox are answered too.
 
 The host compares the whole file with the loaded image and refuses any
 difference. Only an image from an older compiler does not record `replies`, so
@@ -106,6 +106,7 @@ schedulers, so a slow actor does not block the BEAM's normal ones.
 | panic, or any call the host refuses | the turn fails and the actor stops, even if the image ignores the refusal |
 | value from `self.send` | the reply, if the image or its `.attoabi` says the actor sends or the caller gave a `reply_type` |
 | new code, same state schema | used from the next turn |
+| new code, the first that replies | one MIGRATE turn adds the reply; with the same state schema, all values stay |
 | new code, new state schema | one MIGRATE turn: written blocks first, then fields carried by name |
 | failed migration | old state and code stay, with a `ROLLED_BACK` notice |
 

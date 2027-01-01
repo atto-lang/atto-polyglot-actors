@@ -117,8 +117,8 @@ ATTO_API atto_status atto_native_spawn(atto_native_host *host, atto_native_image
  * Give a live actor new code between two of its turns. State, mailbox and
  * identity stay.
  *
- * With the same state schema, the next turn runs the new code. Otherwise a
- * MIGRATE turn converts the state first. An `upgrade from` block in the new
+ * With the same state schema, the next turn normally runs the new code. Otherwise
+ * a MIGRATE turn converts the state first. An `upgrade from` block in the new
  * image wins, then a `downgrade to` block in the old one, then the derived
  * rule: carry fields with the same name, and start new ones from their
  * constant. If the conversion fails, the actor keeps its old state and code
@@ -126,8 +126,11 @@ ATTO_API atto_status atto_native_spawn(atto_native_host *host, atto_native_image
  *
  * The actor keeps the message and reply names it was spawned with. If the next
  * image, or its .attoabi, says that it does not reply, later asks settle as
- * ATTO_E_NO_REPLY. So do asks to an actor that was spawned without a reply, even
- * if the next image replies: spawn a new actor to get its replies.
+ * ATTO_E_NO_REPLY.
+ *
+ * An actor without a reply name gets "Reply" from the first image that is known
+ * to reply, by its traits table or .attoabi. That takes a MIGRATE turn even if
+ * the state schema is the same. Asks already in the mailbox are answered too.
  *
  * ATTO_E_PROTOCOL  another actor type, message protocol or supervisor contract
  * ATTO_E_STATE     no rule converts the state, or a migration is still pending

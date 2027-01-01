@@ -475,8 +475,14 @@ static int block_names(const block *e, const atto_native_image *image, uint32_t 
     return 1;
 }
 
+static int same_state(const atto_native_image *a, const atto_native_image *b) {
+    return a->abi.state_schema == b->abi.state_schema && a->abi.field_count == b->abi.field_count;
+}
+
 static int make_plan(const atto_native_image *from, const atto_native_image *to, plan *p) {
-    for (uint64_t reverse = 0; reverse < 2; ++reverse) {
+    /* Blocks convert between schemas. The same schema keeps its values. */
+    const int same = same_state(from, to);
+    for (uint64_t reverse = 0; !same && reverse < 2; ++reverse) {
         const blocks *m = reverse ? from->blocks : to->blocks;
         for (uint64_t b = 0; m && b < m->count; ++b) {
             const block *e = &m->entries[b];
@@ -522,6 +528,7 @@ typedef struct actor {
     plan plan;
     uint32_t version;                   /* core schema version; only ever grows */
     char *message_type, *reply_type;
+    char *new_reply;                    /* becomes reply_type when pending is committed, or NULL */
 } actor;
 
 /* mu guards the list and every actor in it. It may be held while calling the
@@ -538,6 +545,7 @@ static void actor_free(actor *a) {
     atto_native_image_release(a->pending);
     free(a->message_type);
     free(a->reply_type);
+    free(a->new_reply);
     free(a);
 }
 
@@ -642,18 +650,25 @@ atto_status atto_native_publish(atto_native_host *h, atto_actor_id id, atto_nati
     const descriptor *from = &a->image->abi, *to = &next->abi;
     if (a->pending) { st = ATTO_E_STATE; goto out; }
     if (from->protocol != to->protocol || from->control != to->control) { st = ATTO_E_PROTOCOL; goto out; }
-    if (from->state_schema == to->state_schema && from->field_count == to->field_count) {
+    /* An actor without a reply type gets one with the first code that replies.
+     * That changes its protocol, so it takes a MIGRATE turn. */
+    const int first_reply = !a->reply_type && next->replies == 1;
+    if (!first_reply && same_state(a->image, next)) {
         atto_native_image_release(a->image);
         a->image = retain(next);
         goto out;
     }
     if (a->version == UINT32_MAX || !make_plan(a->image, next, &a->plan)) { st = ATTO_E_STATE; goto out; }
+    char *reply = first_reply ? copy("Reply") : NULL;
+    if (first_reply && !reply) { st = ATTO_E_NO_MEMORY; goto out; }
     atto_protocol *p;
-    st = build_protocol(next, a->version + 1, a->message_type, a->reply_type, NULL, &p);
-    if (st != ATTO_OK) goto out;
-    st = atto_actor_upgrade(h->sys, id, p);
-    atto_protocol_destroy(p);
-    if (st == ATTO_OK) { a->version++; a->pending = retain(next); }
+    st = build_protocol(next, a->version + 1, a->message_type, first_reply ? reply : a->reply_type, NULL, &p);
+    if (st == ATTO_OK) {
+        st = atto_actor_upgrade(h->sys, id, p);
+        atto_protocol_destroy(p);
+    }
+    if (st == ATTO_OK) { a->version++; a->pending = retain(next); a->new_reply = reply; }
+    else free(reply);
 out:
     pthread_mutex_unlock(&h->mu);
     return st;
@@ -697,7 +712,7 @@ atto_status atto_native_run_turn(atto_native_host *h, atto_turn_id turn) {
         int64_t sent = 0;
         ok = t.starting || atto_turn_message(h->sys, turn, NULL, 0, NULL, bytes, sizeof bytes, NULL) == ATTO_OK;
         ok = ok && run_image(&t, t.starting ? 0 : atto_decode_i64(bytes), &sent);
-        /* reply_type never changes after spawn. New code may not reply any more. */
+        /* Only this actor's MIGRATE turn sets reply_type. New code may not reply any more. */
         if (ok && !t.starting && a->reply_type && image->replies != 0) {
             atto_encode_i64(sent, bytes);
             st = atto_turn_reply(h->sys, turn, a->reply_type, bytes, sizeof bytes);
@@ -709,9 +724,15 @@ atto_status atto_native_run_turn(atto_native_host *h, atto_turn_id turn) {
     pthread_mutex_lock(&h->mu);
     st = atto_turn_end(h->sys, turn, ok ? ATTO_OK : ATTO_E_GUEST_FAULT);
     if (kind == ATTO_TURN_MIGRATE) {
-        if (ok && st == ATTO_OK) { atto_native_image_release(a->image); a->image = retain(pending); }
+        if (ok && st == ATTO_OK) {
+            atto_native_image_release(a->image);
+            a->image = retain(pending);
+            if (a->new_reply) { a->reply_type = a->new_reply; a->new_reply = NULL; }
+        }
         atto_native_image_release(a->pending);
         a->pending = NULL;
+        free(a->new_reply);
+        a->new_reply = NULL;
     } else if (!ok) {
         forget(h, id);
     }

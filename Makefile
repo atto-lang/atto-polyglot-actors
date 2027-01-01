@@ -47,6 +47,7 @@ $(BUILD)/test_cpp: src/tests/test_cpp.cpp src/include/atto/actor.hpp $(STLIB)
 # scripts/test-native-images.sh for images from the real compilers.
 IMAGES := $(BUILD)/images
 IMAGE_VARIANTS := v1=1 doubles=2 adds_field=3 renames=4 converts=5 rescales=6 frozen=7 says_replies=8 says_silent=9 \
+  replies_converts=10 replies_same_state=11 \
   bad_magic=20 bad_version=21 bad_flags=22 extra_slots=23 text_mail=24 bad_blocks=25 \
   short_traits=26 bad_traits=27
 IMAGE_CC = $(CC) -std=c11 -Wall -Wextra -Werror -fPIC -shared -Isrc/include
