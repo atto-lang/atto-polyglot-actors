@@ -118,6 +118,23 @@ class AttoActorsTest < Minitest::Test
     assert_equal [A::CONTROL[:rolled_back], A::CONTROL[:upgraded]], @rt.controls.map { |c| c[1] }
   end
 
+  def test_old_mail_finishes_on_the_old_handler
+    a = @rt.spawn("a", A::Protocol.new(**COUNTER), &counter)
+    [["Inc", 5], ["Get"], ["Inc", 2], ["Get"]].each { |m| @rt.send_msg(a, *m) }
+    v2 = A::Protocol.new(receives: { "Get" => "unit" }, sends: { "Value" => "f64" }, state_version: 2,
+                         fields: { "count" => ["i64", 0], "half" => ["f64", 8] })
+    @rt.upgrade(a, v2) do |t| # v2 cannot read Inc
+      if t.migration? then t.set_f64("half", t.get_i64("count") / 2.0)
+      else t.reply("Value", t.get_f64("half"))
+      end
+    end
+    assert_status(:ATTO_E_PROTOCOL) { @rt.send_msg(a, "Inc", 1) }
+    @rt.run
+    assert_equal 5, A.decode("i64", @rt.recv[2])   # before the last Inc: old handler
+    assert_equal 3.5, A.decode("f64", @rt.recv[2]) # behind it: new handler
+    assert_equal [A::CONTROL[:upgraded]], @rt.controls.map { |c| c[1] }
+  end
+
   def test_actor_description
     a = @rt.spawn("counter", A::Protocol.new(**COUNTER), &counter)
     j = @rt.abi_json(a)

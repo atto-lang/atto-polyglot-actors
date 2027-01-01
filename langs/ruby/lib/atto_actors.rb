@@ -303,6 +303,7 @@ module AttoActors
                    "turn_message")
       @type = tb[0, Native.u32(tl)]
       @payload = pb[0, Native.u32(pl)]
+      rt.begin_migration(@self_id) if migration?
       @protocol = rt.protocol_of(@self_id)
     end
 
@@ -484,6 +485,7 @@ module AttoActors
       Native.check(Native.call(:atto_system_create, ABI_MAJOR, substrate, tenant_budget, c), "system_create")
       @sys = Fiddle::Pointer.new(Native.u64(c))
       @handlers, @protocols, @previous = {}, {}, {}
+      @pending = {} # actor => [handler, protocol] that waits for its MIGRATE turn
       @native = nil # created with the first compiled actor
     end
 
@@ -542,12 +544,20 @@ module AttoActors
       Native.check(Native.call(:atto_native_publish, @native, actor, image.ptr), "publish")
     end
 
+    # Hot upgrade. The old handler first finishes mail that only the old protocol can read.
+    # Then the block gets the MIGRATE turn (turn.migration?) and all later mail. Until then,
+    # a send that only one of the two protocols can read raises AttoError.
     def upgrade(actor, protocol, &handler)
       raise AttoError.new(S[:ATTO_E_STATE], "upgrade: use publish for a native actor") if native?(actor)
 
       Native.check(Native.call(:atto_actor_upgrade, @sys, actor, protocol.ptr), "upgrade")
+      @pending[actor] = [handler, protocol]
+    end
+
+    def begin_migration(actor) # :nodoc:
+      pending = @pending.delete(actor) or return
       @previous[actor] = [@handlers[actor], @protocols[actor]]
-      @handlers[actor], @protocols[actor] = handler, protocol
+      @handlers[actor], @protocols[actor] = pending
     end
 
     def send_msg(to, type, value = nil)

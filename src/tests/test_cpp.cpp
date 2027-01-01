@@ -38,6 +38,30 @@ int main() {
     CHECK(threw);
     CHECK(rt.abi_json(a).find("\"guest_language\":\"c++\"") != std::string::npos);
 
+    // Hot upgrade: a failed migration keeps the old handler, and old mail runs on it first.
+    atto::Protocol v2;
+    v2.receives("Get", "unit").sends("Value", "f64").state(2).field("count", "i64", 0).field("half", "f64", 8);
+    auto u = rt.spawn("u", p, counter);
+    rt.send(u, "Inc", atto::i64(5));
+    rt.upgrade(u, v2, [](atto::Turn &) { throw std::runtime_error("migration bug"); });
+    rt.run();
+    rt.send(u, "Get");
+    rt.send(u, "Inc", atto::i64(2));
+    rt.send(u, "Get");
+    rt.upgrade(u, v2, [](atto::Turn &t) {   // v2 cannot read Inc
+        if (t.is_migration()) t.set_f64(8, static_cast<double>(t.get_i64(0)) / 2);
+        else t.reply("Value", atto::f64(t.get_f64(8)));
+    });
+    threw = false;
+    try { rt.send(u, "Inc", atto::i64(1)); } catch (const atto::Error &e) { threw = e.status == ATTO_E_PROTOCOL; }
+    CHECK(threw);
+    rt.run();
+    CHECK(rt.recv(m) && atto::as_i64(m.payload) == 5);
+    CHECK(rt.recv(m) && atto::as_f64(m.payload) == 3.5);
+    CHECK(rt.control(c) && c.kind == ATTO_CONTROL_ROLLED_BACK);
+    CHECK(rt.control(c) && c.kind == ATTO_CONTROL_UPGRADED);
+    CHECK(!rt.control(c));
+
     // Merged from PR #1: echo over request/reply with structured values, plus lifecycle.
     atto::Protocol ep;
     ep.receives("Echo", "value").sends("Echoed", "value");

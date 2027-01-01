@@ -246,9 +246,11 @@ public:
         handlers_[id] = std::move(handler);
         return id;
     }
+    // The old handler finishes mail that only the old protocol can read. Then handler gets
+    // the MIGRATE turn and everything after; if that turn fails, the old handler stays.
     void upgrade(ActorId id, const Protocol &next, Handler handler) {
         check(atto_actor_upgrade(s_, id, next.get()), "atto_actor_upgrade");
-        handlers_[id] = std::move(handler);  // handles the MIGRATE turn and everything after
+        pending_[id] = std::move(handler);
     }
     void stop(ActorId id) { check(atto_actor_stop(s_, id), "atto_actor_stop"); }
     std::int32_t state(ActorId id) { std::int32_t st; check(atto_actor_state(s_, id, &st), "atto_actor_state"); return st; }
@@ -294,8 +296,17 @@ public:
         if (st == ATTO_IDLE) return false;
         check(st, "atto_next_turn");
         atto_status outcome = ATTO_OK;
+        ActorId migrated = 0;
+        Handler previous;
         try {
             Turn turn(s_, t);
+            auto next = turn.is_migration() ? pending_.find(turn.self()) : pending_.end();
+            if (next != pending_.end()) {
+                migrated = turn.self();
+                previous = std::move(handlers_[migrated]);
+                handlers_[migrated] = std::move(next->second);
+                pending_.erase(next);
+            }
             auto it = handlers_.find(turn.self());
             if (it == handlers_.end()) outcome = ATTO_E_GUEST_FAULT;
             else it->second(turn);
@@ -303,6 +314,7 @@ public:
             outcome = ATTO_E_GUEST_FAULT;
         }
         check(atto_turn_end(s_, t, outcome), "atto_turn_end");
+        if (migrated && outcome != ATTO_OK) handlers_[migrated] = std::move(previous);
         return true;
     }
     std::size_t run() { std::size_t n = 0; while (run_once()) n++; return n; }
@@ -336,7 +348,7 @@ public:
 
 private:
     atto_system *s_ = nullptr;
-    std::unordered_map<ActorId, Handler> handlers_;
+    std::unordered_map<ActorId, Handler> handlers_, pending_;  // pending: waits for its MIGRATE turn
 };
 
 }  // namespace atto

@@ -317,6 +317,8 @@ class Turn:
         _check(_turn_message(self._s, turn_id, tb, tl.value + 1, C.byref(tl), pb, pl.value, C.byref(pl)), "turn_message")
         self.type = tb.value.decode()
         self.payload = bytes(pb[:pl.value])
+        if self.is_migration:
+            rt._begin_migration(self.self_id)
         self.proto = rt._protocols.get(self.self_id)
 
     @property
@@ -511,6 +513,7 @@ class Runtime:
         self._s = s
         self._handlers, self._protocols = {}, {}
         self._native = None  # created with the first native actor
+        self._pending = {}  # actor -> (handler, protocol) that waits for its MIGRATE turn
         self._previous = {}  # actor -> (handler, protocol) to restore if a migration rolls back
 
     def close(self):
@@ -571,12 +574,19 @@ class Runtime:
         _check(_native_publish(self._native, actor, image._p), "publish")
 
     def upgrade(self, actor, protocol, handler):
-        """Hot upgrade: handler gets the MIGRATE turn first (turn.is_migration), then all later mail."""
+        """Hot upgrade. The old handler first finishes mail that only the old protocol can read.
+        Then handler gets the MIGRATE turn (turn.is_migration) and all later mail. Until then,
+        a send that only one of the two protocols can read raises AttoError."""
         if isinstance(self._protocols.get(actor), _NativeKinds):
             raise AttoError(ATTO_E_STATE, "upgrade: use publish() for a native actor")
         _check(_actor_upgrade(self._s, actor, protocol._p), "upgrade")
-        self._previous[actor] = (self._handlers[actor], self._protocols[actor])
-        self._handlers[actor], self._protocols[actor] = handler, protocol
+        self._pending[actor] = (handler, protocol)
+
+    def _begin_migration(self, actor):
+        pending = self._pending.pop(actor, None)
+        if pending:
+            self._previous[actor] = (self._handlers[actor], self._protocols[actor])
+            self._handlers[actor], self._protocols[actor] = pending
 
     def send(self, to, type_, value=None):
         proto = self._protocols.get(to)

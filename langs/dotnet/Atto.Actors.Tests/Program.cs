@@ -105,6 +105,26 @@ using (var rt = new Runtime())
 
 using (var rt = new Runtime())
 {
+    var a = rt.Spawn("a", CounterProto(), Counter);
+    rt.Send(a, "Inc", 5L);
+    rt.Send(a, "Get");
+    rt.Send(a, "Inc", 2L);
+    rt.Send(a, "Get");
+    var v2 = new Protocol().Receives("Get", "unit").Sends("Value", "f64").State(2).Field("count", "i64", 0).Field("half", "f64", 8);
+    rt.Upgrade(a, v2, t => // v2 cannot read Inc
+    {
+        if (t.IsMigration) t.SetF64("half", t.GetI64("count") / 2.0);
+        else t.Reply("Value", t.GetF64("half"));
+    });
+    Expect(Status.Protocol, () => rt.Send(a, "Inc", 1L), "only the old protocol reads Inc");
+    rt.Run();
+    Check(I64(rt.Recv()) == 5, "mail before the last Inc ran on the old handler");
+    Check((double)Codec.Decode("f64", rt.Recv()!.Value.Payload)! == 3.5, "mail behind it ran on the new handler");
+    Check(rt.Controls().Select(c => c.Kind).SequenceEqual([Status.ControlUpgraded]), "no old mail was lost");
+}
+
+using (var rt = new Runtime())
+{
     var j = rt.AbiJson(rt.Spawn("counter", CounterProto(), Counter, language: "fsharp"));
     Check(j.Contains("\"substrate\":\"clr\"") && j.Contains("\"guest_language\":\"fsharp\""), "actor description");
 }

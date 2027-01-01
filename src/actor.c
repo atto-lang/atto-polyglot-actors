@@ -486,6 +486,7 @@ typedef struct actor {
     int reserved_held;        /* tenant reservation not yet refunded */
     char *name, *lang;
     atto_protocol *proto, *pending;
+    uint32_t old_mail;        /* while pending: queued messages up to the last one only proto can read */
     uint8_t *heap;
     uint32_t heap_cap, heap_used;
     uint64_t max_heap;
@@ -823,6 +824,11 @@ atto_status atto_actor_state(atto_system *sys, atto_actor_id id, int32_t *out) {
     return st;
 }
 
+static int reads(const atto_protocol *p, const char *type, int kind) {
+    const entry_t *e = entries_find(&p->recv, type);
+    return e && e->kind == kind;
+}
+
 atto_status atto_actor_upgrade(atto_system *sys, atto_actor_id id, const atto_protocol *next) {
     if (!sys || !next) return ATTO_E_INVALID_ARG;
     MUTEX_LOCK(&sys->mu);
@@ -833,7 +839,13 @@ atto_status atto_actor_upgrade(atto_system *sys, atto_actor_id id, const atto_pr
     if (next->schema_version <= a->proto->schema_version) { st = ATTO_E_INVALID_ARG; goto out; }
     if (protocol_fields_end(next) > a->max_heap) { st = ATTO_E_BUDGET; goto out; }
     a->pending = protocol_clone(next);
-    if (!a->pending) st = ATTO_E_NO_MEMORY;
+    if (!a->pending) { st = ATTO_E_NO_MEMORY; goto out; }
+    a->old_mail = 0;
+    uint32_t at = 0;
+    for (const msg_t *m = a->mailbox.head; m; m = m->next) {
+        at++;
+        if (!reads(a->pending, m->type, m->kind)) a->old_mail = at;
+    }
 out:
     MUTEX_UNLOCK(&sys->mu);
     return st;
@@ -923,6 +935,28 @@ out:
 
 /* ------------------------------------------------------------------ mail */
 
+/* The entry a new message must match, or NULL and the reason. While an upgrade
+ * waits, only mail both protocols can read is taken, so the wait ends. */
+static const entry_t *admit(const actor_t *a, const char *type, atto_status *st) {
+    const entry_t *e = entries_find(&a->proto->recv, type);
+    if (!e) {
+        /* Only the next protocol reads it: the sender may try again. */
+        *st = a->pending && entries_find(&a->pending->recv, type) ? ATTO_E_MAILBOX_FULL : ATTO_E_PROTOCOL;
+        return NULL;
+    }
+    if (a->pending && !reads(a->pending, type, e->kind)) { *st = ATTO_E_PROTOCOL; return NULL; }
+    return e;
+}
+
+/* A turn that has not ended may have sent mail that only the current protocol
+ * can read, before the upgrade was requested. Its send returned ATTO_OK. */
+static int old_mail_staged(const atto_system *sys, const actor_t *a, atto_actor_id id) {
+    for (uint32_t i = 0; i < sys->nslots; i++)
+        for (const msg_t *m = sys->slots[i]->staged.head; m; m = m->next)
+            if (m->to == id && !reads(a->pending, m->type, m->kind)) return 1;
+    return 0;
+}
+
 static atto_status copy_msg(const msg_t *m, char *tb, uint32_t tcap, uint32_t *tlen,
                             uint8_t *pb, uint32_t pcap, uint32_t *plen);
 
@@ -934,8 +968,8 @@ static atto_status host_send(atto_system *sys, atto_actor_id to, const char *typ
     actor_t *a = actor_lookup(sys, to, &st, 1);
     if (!a) goto out;
     if (a->retired || a->state != ATTO_ACTOR_RUNNING || a->stop_requested) { st = ATTO_E_STATE; goto out; }
-    const entry_t *e = entries_find(&a->proto->recv, type);
-    if (!e) { st = ATTO_E_PROTOCOL; goto out; }
+    const entry_t *e = admit(a, type, &st);
+    if (!e) goto out;
     if ((st = payload_check(e->kind, payload, len)) != ATTO_OK) goto out;
     if (a->mailbox.count >= a->mailbox_capacity) { st = ATTO_E_MAILBOX_FULL; goto out; }
     msg_t *m = msg_new(type, e->kind, payload, len, ATTO_HOST, to);
@@ -1037,6 +1071,9 @@ atto_status atto_next_turn(atto_system *sys, atto_turn_id *out) {
         actor_t *a = sys->slots[slot];
         if (a->state != ATTO_ACTOR_RUNNING || a->retired || a->turn) continue;
         if (!a->pending && a->mailbox.count == 0 && !a->start_pending && !a->stop_pending) continue;
+        /* Old mail finishes on the old protocol first (chapter 27 rule 19). */
+        int migrate = a->pending && !a->old_mail && !old_mail_staged(sys, a, make_id(slot, a->generation));
+        if (a->pending && !migrate && a->mailbox.count == 0 && !a->start_pending && !a->stop_pending) continue;
         if (a->start_pending) {
             a->turn_kind = ATTO_TURN_START;
             a->turn_msg = a->start_msg;
@@ -1054,7 +1091,7 @@ atto_status atto_next_turn(atto_system *sys, atto_turn_id *out) {
             a->stop_pending = 0;
             a->turn_kind = ATTO_TURN_STOP;
             a->turn_msg = m;
-        } else if (a->pending) {
+        } else if (migrate) {
             /* MIGRATE turn: snapshot, then extend the heap to the new declared fields. */
             uint64_t need = protocol_fields_end(a->pending);
             uint8_t ver[8];
@@ -1068,6 +1105,7 @@ atto_status atto_next_turn(atto_system *sys, atto_turn_id *out) {
                     msg_free(m); free(snap);
                     atto_protocol_destroy(a->pending); a->pending = NULL;
                     control_push(sys, make_id(slot, a->generation), ATTO_CONTROL_ROLLED_BACK, ATTO_E_BUDGET);
+                    k--;   /* same actor again: its mail still waits */
                     continue;
                 }
                 memset(a->heap + a->heap_used, 0, (size_t)(need - a->heap_used));
@@ -1080,6 +1118,7 @@ atto_status atto_next_turn(atto_system *sys, atto_turn_id *out) {
         } else {
             a->turn_kind = ATTO_TURN_MESSAGE;
             a->turn_msg = q_pop(&a->mailbox);
+            if (a->old_mail) a->old_mail--;
         }
         sys->turn_seq = (sys->turn_seq + 1) & TURN_SEQ_MASK;
         if (sys->turn_seq == 0) sys->turn_seq = 1;
@@ -1141,8 +1180,9 @@ static atto_status turn_send_locked(atto_system *sys, actor_t *a, uint32_t slot,
     if (to != ATTO_HOST) {
         actor_t *t = actor_lookup(sys, to, &st, 0);
         if (!t) goto out;
-        const entry_t *te = entries_find(&t->proto->recv, type);
-        if (!te || te->kind != e->kind) { st = ATTO_E_PROTOCOL; goto out; }
+        const entry_t *te = admit(t, type, &st);
+        if (!te) goto out;
+        if (te->kind != e->kind) { st = ATTO_E_PROTOCOL; goto out; }
     }
     msg_t *m = msg_new(type, e->kind, payload, len, make_id(slot, a->generation), to);
     if (!m) { st = ATTO_E_NO_MEMORY; goto out; }
@@ -1196,6 +1236,7 @@ static void publish(atto_system *sys, msg_t *m) {
     if (t && t->mailbox.count >= t->mailbox_capacity) { t = NULL; st = ATTO_E_MAILBOX_FULL; }
     if (!t) { control_push(sys, m->to, ATTO_CONTROL_DEAD_LETTER, st); msg_free(m); return; }
     q_push(&t->mailbox, m);
+    if (t->pending && !reads(t->pending, m->type, m->kind)) t->old_mail = t->mailbox.count;
 }
 
 atto_status atto_turn_end(atto_system *sys, atto_turn_id turn, atto_status outcome) {
@@ -1212,14 +1253,6 @@ atto_status atto_turn_end(atto_system *sys, atto_turn_id turn, atto_status outco
             atto_protocol_destroy(a->proto);
             a->proto = a->pending;
             a->pending = NULL;
-            /* Drain: queued mail the new protocol no longer accepts is dead-lettered. */
-            queue_t keep = {0};
-            while ((m = q_pop(&a->mailbox)) != NULL) {
-                const entry_t *e = entries_find(&a->proto->recv, m->type);
-                if (e && e->kind == m->kind) q_push(&keep, m);
-                else { control_push(sys, id, ATTO_CONTROL_DEAD_LETTER, ATTO_E_PROTOCOL); msg_drop(sys, m, ATTO_E_PROTOCOL); }
-            }
-            a->mailbox = keep;
             control_push(sys, id, ATTO_CONTROL_UPGRADED, (int32_t)a->proto->schema_version);
         } else {
             /* Failure-atomic rollback: restore the heap byte-for-byte. */
@@ -1469,8 +1502,8 @@ atto_status atto_wake(atto_system *sys, atto_ticket_id ticket, const char *type,
     actor_t *a = actor_lookup(sys, t->actor, &st, 0);
     if (!a) goto out;  /* unreachable: retirement revokes tickets */
     if (a->stop_requested) { st = ATTO_E_STATE; goto out; }
-    const entry_t *e = entries_find(&a->proto->recv, type);
-    if (!e) { st = ATTO_E_PROTOCOL; goto out; }
+    const entry_t *e = admit(a, type, &st);
+    if (!e) goto out;
     if ((st = payload_check(e->kind, payload, len)) != ATTO_OK) goto out;
     if (a->mailbox.count >= a->mailbox_capacity) { st = ATTO_E_MAILBOX_FULL; goto out; } /* ticket kept */
     msg_t *m = msg_new(type, e->kind, payload, len, t->actor, t->actor);

@@ -274,6 +274,7 @@ final class Turn
         Native::check($f->atto_turn_message($rt->sys, $t, $tb, $tn + 1, \FFI::addr($tl), $pb, $pn, \FFI::addr($pl)), 'turn_message');
         $this->type = \FFI::string($tb, $tn);
         $this->payload = $pn ? \FFI::string($pb, $pn) : '';
+        if ($this->isMigration()) { $rt->beginMigration($this->self); }
         $this->protocol = $rt->protocolOf($this->self);
     }
 
@@ -453,6 +454,7 @@ final class Runtime
     public readonly \FFI\CData $sys;
     /** @var array<int, array{0: ?callable, 1: Protocol|NativeKinds}> */
     private array $actors = [], $previous = [];
+    private array $pending = []; // actor => [handler, protocol] that waits for its MIGRATE turn
     private bool $closed = false;
     /** Runs compiled actors. Created with the first one. */
     private ?\FFI\CData $native = null;
@@ -544,14 +546,27 @@ final class Runtime
 
     private function isNative(int $actor): bool { return ($this->actors[$actor][1] ?? null) instanceof NativeKinds; }
 
+    /**
+     * Hot upgrade. The old handler first finishes mail that only the old protocol can read. Then
+     * $handler gets the MIGRATE turn and all later mail. Until then, a send that only one of the
+     * two protocols can read throws.
+     */
     public function upgrade(int $actor, Protocol $next, callable $handler): void
     {
         if ($this->isNative($actor)) {
             throw new AttoException(Status::STATE, 'upgrade: use publish for a native actor');
         }
         Native::check(Native::ffi()->atto_actor_upgrade($this->sys, $actor, $next->ptr), 'upgrade');
+        $this->pending[$actor] = [$handler, $next];
+    }
+
+    /** @internal */
+    public function beginMigration(int $actor): void
+    {
+        if (!isset($this->pending[$actor])) { return; }
         $this->previous[$actor] = $this->actors[$actor];
-        $this->actors[$actor] = [$handler, $next];
+        $this->actors[$actor] = $this->pending[$actor];
+        unset($this->pending[$actor]);
     }
 
     public function send(int $to, string $type, mixed $value = null): void

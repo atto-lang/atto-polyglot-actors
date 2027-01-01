@@ -76,6 +76,24 @@ test('wake ticket from an async callback', async () => {
   rt.close();
 });
 
+test('old mail finishes on the old handler', () => {
+  const rt = new Runtime();
+  const a = rt.spawn('a', new Protocol(COUNTER), counter);
+  rt.send(a, 'Inc', 5n); rt.send(a, 'Get'); rt.send(a, 'Inc', 2n); rt.send(a, 'Get');
+  const v2 = new Protocol({ receives: { Get: 'unit' }, sends: { Value: 'f64' }, stateVersion: 2,
+    fields: { count: ['i64', 0], half: ['f64', 8] } });
+  rt.upgrade(a, v2, (t) => { // v2 cannot read Inc
+    if (t.isMigration) t.setF64('half', Number(t.getI64('count')) / 2);
+    else t.reply('Value', t.getF64('half'));
+  });
+  rejects(() => rt.send(a, 'Inc', 1n), Status.ATTO_E_PROTOCOL);
+  rt.run();
+  assert.strictEqual(codec.i64.dec(rt.recv().payload), 5n); // before the last Inc: old handler
+  assert.strictEqual(codec.f64.dec(rt.recv().payload), 3.5); // behind it: new handler
+  assert.deepStrictEqual(rt.controls().map((c) => c.kind), [Control.UPGRADED]);
+  rt.close();
+});
+
 test('hot upgrade with rollback', () => {
   const rt = new Runtime();
   const a = rt.spawn('a', new Protocol(COUNTER), counter);
