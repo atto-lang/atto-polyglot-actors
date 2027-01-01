@@ -7,6 +7,7 @@
 native_images_test_() ->
     [{Name, {timeout, 60, F}} || {Name, F} <- [
         {"calls, code swap and migration", fun calls_swap_and_migration/0},
+        {"an .attoabi file says whether the actor replies", fun attoabi/0},
         {"an Erlang actor talks to a compiled one", fun mixed_actors/0},
         {"failures stay contained", fun failures/0},
         {"refused images", fun refused/0}]].
@@ -37,6 +38,18 @@ calls_swap_and_migration() ->
     [?assertNotEqual(nomatch, binary:match(Abi, F)) || F <- [<<"\"total\"">>, <<"\"seen\"">>]],
     ?assert(lists:member(upgraded, kinds(Rt6))),
     atto_actors:close(Rt6).
+
+attoabi() ->
+    Abi = fun(Name) -> #{manifest => ?IMAGES ++ Name ++ ".attoabi"} end,
+    Spawn = fun(Rt, Name, Image, Opts) -> atto_actors:spawn_native(Rt, Name, Image, Opts) end,
+    {A, Rt1} = Spawn(atto_actors:new(), <<"a">>, load("adds_field", Abi("adds_field")), #{}),
+    {{<<"Reply">>, 1006}, Rt2} = atto_actors:call(Rt1, A, <<"Message">>, 1),
+    Silent = load("v1", Abi("silent")),
+    {B, Rt3} = Spawn(Rt2, <<"b">>, Silent, #{}),
+    ?assertError({atto, no_reply, _}, atto_actors:call(Rt3, B, <<"Message">>, 1)),
+    ?assertError({atto, invalid_arg, _}, Spawn(Rt3, <<"c">>, Silent, #{reply => <<"Total">>})),
+    ?assertError({atto, abi_mismatch, _}, load("v1", Abi("adds_field"))),
+    atto_actors:close(Rt3).
 
 mixed_actors() ->
     {Native, Rt1} = counter(atto_actors:new()),

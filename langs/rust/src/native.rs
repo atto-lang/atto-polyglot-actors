@@ -36,7 +36,8 @@ impl NativeImage {
         Ok(NativeImage(image))
     }
 
-    /// Take the real field names from the manifest text the compiler wrote.
+    /// Take the real field names from a text the compiler wrote: a state
+    /// manifest, or an `.attoabi`, which also says whether the actor replies.
     /// Refused if it does not describe this image exactly.
     pub fn describe(self, manifest: &str) -> Result<Self> {
         check(unsafe { ffi::atto_native_image_describe(self.0, manifest.as_ptr().cast(), manifest.len() as u32) },
@@ -46,8 +47,9 @@ impl NativeImage {
 }
 
 /// How a compiled actor appears to others. It takes `i64` messages of type
-/// `message` and answers with `i64`s of type `reply`. Use `None` if it never
-/// sends: a call then fails with `NO_REPLY` instead of returning a made-up 0.
+/// `message` and answers with `i64`s of type `reply`. If the image was described
+/// with its `.attoabi`, `None` means "Reply" when it replies. Otherwise use `None`
+/// if it never sends: a call then fails with `NO_REPLY` instead of a made-up 0.
 #[derive(Debug, Clone)]
 pub struct NativeOptions<'a> {
     pub message: &'a str,

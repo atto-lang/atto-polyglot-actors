@@ -444,8 +444,8 @@ module AttoActors
 
   # One actor compiled by atto-source.llvm or atto-source.cranelift and linked with
   # native_image_stub.c. sha256 (hex or 32 bytes) refuses any other file before its
-  # code runs. manifest is the file the compiler wrote next to the image; it gives
-  # the real field names. Native code is trusted: a crash in it ends this process.
+  # code runs. manifest is a file the compiler wrote next to the image: either kind
+  # gives the real field names, and an .attoabi also says whether it replies. Native code is trusted: a crash in it ends this process.
   class NativeImage
     attr_reader :ptr, :actor_type
 
@@ -514,8 +514,9 @@ module AttoActors
     end
 
     # Run a compiled actor. It takes int messages of type message and answers with
-    # ints of type reply. Leave reply out if it never sends: a call then raises
-    # ATTO_E_NO_REPLY instead of returning a made-up 0.
+    # ints of type reply. An image loaded with its .attoabi file knows whether it
+    # replies; reply is then "Reply" unless named. Without that file, leave reply out if
+    # it never sends: a call then raises ATTO_E_NO_REPLY instead of returning a made-up 0.
     def spawn_native(name, image, message: "Message", reply: nil, max_heap: 64 << 10, mailbox: 0)
       unless @native
         c = Native.cell
@@ -528,7 +529,7 @@ module AttoActors
       c = Native.cell
       Native.check(Native.call(:atto_native_spawn, @native, image.ptr, name, options, c), "spawn_native #{name}")
       id = Native.u64(c)
-      @protocols[id] = NativeKinds.new({ message => "i64" }, reply ? { reply => "i64" } : {})
+      @protocols[id] = NativeKinds.new({ message => "i64" }, { (reply || "Reply") => "i64" })
       id
     end
 

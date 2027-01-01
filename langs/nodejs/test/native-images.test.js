@@ -63,3 +63,14 @@ test('native: refused images', (t) => {
   assert.throws(() => load(rt, 'missing'), { code: 'ENOENT' });
   assert.throws(() => load(rt, 'v1', { sha256: 'abcd' }), RangeError);
 });
+
+test('native: an .attoabi file says whether the actor replies', (t) => {
+  const rt = start(t), abi = (name) => ({ manifest: path.join(images, `${name}.attoabi`) });
+  const a = rt.spawnNative('a', load(rt, 'adds_field', abi('adds_field')));
+  assert.deepStrictEqual(rt.call(a, 'Message', 1n), { type: 'Reply', value: 1006n });
+  const silent = load(rt, 'v1', abi('silent'));
+  const b = rt.spawnNative('b', silent);
+  fails(Status.ATTO_E_NO_REPLY, () => rt.call(b, 'Message', 1n));
+  fails(Status.ATTO_E_INVALID_ARG, () => rt.spawnNative('c', silent, { reply: 'Total' }));
+  fails(Status.ATTO_E_ABI_MISMATCH, () => load(rt, 'v1', abi('adds_field')));
+});

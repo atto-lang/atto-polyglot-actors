@@ -166,8 +166,9 @@ public final class Runtime implements AutoCloseable {
 
     /**
      * Run a compiled actor. It takes long messages of type {@code message} and answers with
-     * longs of type {@code reply}. Pass null if it never sends: a call then fails with
-     * NO_REPLY instead of returning a made-up 0.
+     * longs of type {@code reply}. An image loaded with its .attoabi file knows whether it
+     * replies, and null then means "Reply". Without that file, pass null if it never sends: a
+     * call then fails with NO_REPLY instead of returning a made-up 0.
      */
     public long spawnNative(String name, NativeImage image, String message, String reply, long maxHeap, int mailbox) {
         try (Arena a = Arena.ofConfined()) {

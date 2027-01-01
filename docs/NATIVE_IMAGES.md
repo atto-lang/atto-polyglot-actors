@@ -10,8 +10,9 @@ Scope: int state, int mail, Linux and macOS. All nine language bindings can use 
 ## Build an image
 
 ```sh
-orescranelift emit-native-actor-image-v1 counter.atto counter.o counter.manifest
-# or: oreslang-llvmc --target=host --actor-state-manifest=counter.manifest counter.atto, then compile the IR
+orescranelift emit-native-actor-image-v1 counter.atto counter.o
+orescranelift emit-native-actor-interface-v1 counter.atto counter.attoabi counter.attoi
+# or: oreslang-llvmc --target=host --actor-abi=counter.attoabi counter.atto, then compile the IR
 cc -shared -fPIC -Isrc/include counter.o src/native_image_stub.c -o counter.so
 ```
 
@@ -33,6 +34,7 @@ const atto_native_options options = {
     .size = sizeof options, .message_type = "Add", .reply_type = "Total"};
 
 atto_native_image_load("counter.so", expected_sha256, "Counter", &image);
+atto_native_image_describe(image, attoabi_text, attoabi_length);
 atto_native_host_create(system, &host);
 atto_native_spawn(host, image, "counter", &options, &counter);
 
@@ -41,11 +43,22 @@ for (atto_turn_id turn; atto_next_turn(system, &turn) == ATTO_OK;)
         run_my_own_actor(turn);
 ```
 
-An image holds only hashes of its field names. Pass the manifest its compiler
-wrote to `atto_native_image_describe` right after loading, and actors show their
-real names, also after a migration. A manifest that does not match the image is
-refused. The manifest does not say whether the actor replies, so `reply_type`
-stays the caller's to give.
+An image holds only hashes of its field names. Pass the `.attoabi` file its
+compiler wrote to `atto_native_image_describe` right after loading:
+
+- Actors show their real field names, also after a migration.
+- The host knows whether the actor replies. Without a `reply_type`, a reply is
+  named `Reply`. Naming one for an actor that never sends is refused.
+- If a later image's file says it no longer replies, asks settle as
+  `ATTO_E_NO_REPLY`.
+
+The host compares the whole file with the loaded image and refuses any
+difference. The one thing it cannot check is `replies`, which an image does not
+record. The file has no names for the messages, so without your own they are
+`Message` and `Reply`.
+
+The older state manifest (`--actor-state-manifest`) is accepted too. It gives the
+field names, but does not say whether the actor replies.
 
 `atto_native_publish(host, counter, next)` gives the live actor new code.
 
@@ -57,11 +70,11 @@ Every binding has the same three functions. In Python:
 import atto_actors as atto
 
 rt = atto.Runtime()
-image = rt.load_image("counter.so", "Counter", manifest="counter.manifest")
+image = rt.load_image("counter.so", "Counter", manifest="counter.attoabi")
 counter = rt.spawn_native("counter", image, message="Add", reply="Total")
 rt.call(counter, "Add", 5)          # ("Total", 5)
 
-rt.publish(counter, rt.load_image("counter-v2.so", "Counter", manifest="counter-v2.manifest"))
+rt.publish(counter, rt.load_image("counter-v2.so", "Counter", manifest="counter-v2.attoabi"))
 ```
 
 Native actors share the runtime with actors written in the host language. They
@@ -87,13 +100,14 @@ schedulers, so a slow actor does not block the BEAM's normal ones.
 | --- | --- |
 | field `i` | heap cell at offset `i * 8`; initialized once, during START; `val` fields are read-only |
 | panic, or any call the host refuses | the turn fails and the actor stops, even if the image ignores the refusal |
-| value from `self.send` | the reply, if the caller gave a `reply_type` |
+| value from `self.send` | the reply, if the `.attoabi` says the actor sends or the caller gave a `reply_type` |
 | new code, same state schema | used from the next turn |
 | new code, new state schema | one MIGRATE turn: written blocks first, then fields carried by name |
 | failed migration | old state and code stay, with a `ROLLED_BACK` notice |
 
-An image returns 0 both for "sent 0" and "sent nothing". Without a `reply_type`,
-an ask settles as `ATTO_E_NO_REPLY` instead of a made-up zero.
+An image returns 0 both for "sent 0" and "sent nothing". Without an `.attoabi`
+file or a `reply_type`, an ask settles as `ATTO_E_NO_REPLY` instead of a made-up
+zero.
 
 ## Limits
 

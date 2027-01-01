@@ -48,6 +48,17 @@ class NativeImagesTest < Minitest::Test
     assert_includes @rt.controls.map { |c| c[1] }, A::CONTROL[:upgraded]
   end
 
+  def test_an_attoabi_file_says_whether_the_actor_replies
+    abi = ->(name) { { manifest: File.join(IMAGES, "#{name}.attoabi") } }
+    a = @rt.spawn_native("a", load("adds_field", **abi["adds_field"]))
+    assert_equal ["Reply", 1006], @rt.call(a, "Message", 1)
+    silent = load("v1", **abi["silent"])
+    b = @rt.spawn_native("b", silent)
+    assert_status(:ATTO_E_NO_REPLY) { @rt.call(b, "Message", 1) }
+    assert_status(:ATTO_E_INVALID_ARG) { @rt.spawn_native("c", silent, reply: "Total") }
+    assert_status(:ATTO_E_ABI_MISMATCH) { load("v1", **abi["adds_field"]) }
+  end
+
   def test_a_ruby_actor_talks_to_a_compiled_one
     native, seen = counter, []
     p = A::Protocol.new(receives: { "Go" => "i64", "Total" => "i64" }, sends: { "Add" => "i64" })

@@ -71,13 +71,20 @@ ATTO_API atto_status atto_native_image_load(const char *path, const uint8_t sha2
 ATTO_API void        atto_native_image_release(atto_native_image *image);
 
 /*
- * Give an image its real field names, from the manifest its compiler wrote
- * (atto.actor.state-manifest.v1: oreslang-llvmc --actor-state-manifest=PATH, or
- * the third argument of orescranelift emit-native-actor-image-v1). Call it once,
- * right after loading. ATTO_E_ABI_MISMATCH if the text does not describe this
- * image exactly; the image then stays usable without names.
+ * Give an image its real field names, from a file its compiler wrote:
+ *
+ *   .attoabi        also says whether the actor replies. oreslang-llvmc
+ *                   --actor-abi=PATH, or orescranelift
+ *                   emit-native-actor-interface-v1.
+ *   state manifest  names only. oreslang-llvmc --actor-state-manifest=PATH, or
+ *                   the third argument of emit-native-actor-image-v1.
+ *
+ * Call it once, right after loading. ATTO_E_ABI_MISMATCH if the text does not
+ * describe this image exactly; the image then stays usable without it. All of
+ * the text is checked against the image except "replies", which an image does
+ * not record.
  */
-ATTO_API atto_status atto_native_image_describe(atto_native_image *image, const char *manifest, uint32_t length);
+ATTO_API atto_status atto_native_image_describe(atto_native_image *image, const char *text, uint32_t length);
 
 /* Runs native actors in sys. Destroy it before sys. */
 ATTO_API atto_status atto_native_host_create(atto_system *sys, atto_native_host **out);
@@ -87,9 +94,11 @@ ATTO_API void        atto_native_host_destroy(atto_native_host *host);
  * An image holds hashes, not names, so the caller supplies the names other
  * actors and the .attoabi descriptor should see.
  *
- * reply_type: NULL if the actor never sends. An image returns 0 both for
- * "sent 0" and "sent nothing", so the caller has to say which it means. With
- * NULL, an ask settles as ATTO_E_NO_REPLY.
+ * reply_type: an image returns 0 both for "sent 0" and "sent nothing". If it was
+ * described with an .attoabi file, the host knows which: NULL means "Reply" when
+ * the actor replies, and naming a reply for one that does not is
+ * ATTO_E_INVALID_ARG. Otherwise the caller has to say: NULL means that the actor
+ * never sends, and an ask settles as ATTO_E_NO_REPLY.
  */
 typedef struct atto_native_options {
     uint32_t size;                   /* sizeof(atto_native_options) */
@@ -97,8 +106,8 @@ typedef struct atto_native_options {
     uint64_t max_heap_bytes;         /* 0 = 64 KiB */
     const char *message_type;        /* NULL = "Message" */
     const char *reply_type;
-    const char *const *field_names;  /* in field order, checked against the image. NULL = the image's
-                                      * manifest if it has one, else generated */
+    const char *const *field_names;  /* in field order, checked against the image. NULL = those the
+                                      * image was described with, else generated */
 } atto_native_options;
 
 ATTO_API atto_status atto_native_spawn(atto_native_host *host, atto_native_image *image, const char *name,
@@ -114,6 +123,10 @@ ATTO_API atto_status atto_native_spawn(atto_native_host *host, atto_native_image
  * rule: carry fields with the same name, and start new ones from their
  * constant. If the conversion fails, the actor keeps its old state and code
  * (ATTO_CONTROL_ROLLED_BACK).
+ *
+ * The actor keeps the message and reply names it was spawned with. If the next
+ * image's .attoabi says that it does not reply, later asks settle as
+ * ATTO_E_NO_REPLY.
  *
  * ATTO_E_PROTOCOL  another actor type, message protocol or supervisor contract
  * ATTO_E_STATE     no rule converts the state, or a migration is still pending

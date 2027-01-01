@@ -464,8 +464,9 @@ class NativeImage:
     with native_image_stub.c. Any number of actors and runtimes can use it.
 
     sha256 (hex or 32 bytes) refuses a file with any other digest before its code
-    runs; take it from a trusted release record. manifest is the path of the file
-    the compiler wrote next to the image, and gives the real field names.
+    runs; take it from a trusted release record. manifest is the path of a file the
+    compiler wrote next to the image. Either kind gives the real field names, and an
+    .attoabi file also says whether the actor replies.
 
     Native code is trusted: a crash in it takes this process down.
     """
@@ -500,7 +501,7 @@ class _NativeKinds:
 
     def __init__(self, message, reply):
         self.receives_kinds = {message: "i64"}
-        self.sends_kinds = {reply: "i64"} if reply else {}
+        self.sends_kinds = {reply or "Reply": "i64"}
 
 
 class Runtime:
@@ -543,9 +544,10 @@ class Runtime:
 
     def spawn_native(self, name, image, message="Message", reply=None, max_heap=64 << 10, mailbox=0):
         """Run an actor compiled from Atto source. It takes int messages of type
-        `message` and answers with ints of type `reply`. An image cannot say
-        whether its actor answers, so leave reply out if it never sends: a call
-        then raises ATTO_E_NO_REPLY instead of returning a made-up 0."""
+        `message` and answers with ints of type `reply`. An image loaded with its
+        .attoabi file knows whether its actor answers, and reply is then "Reply"
+        unless you name it. Without that file, leave reply out if the actor never
+        sends: a call then raises ATTO_E_NO_REPLY instead of returning a made-up 0."""
         if self._native is None:
             h = _host()
             _check(_native_host_create(self._s, C.byref(h)), "native_host_create")

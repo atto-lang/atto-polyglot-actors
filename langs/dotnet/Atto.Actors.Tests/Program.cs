@@ -172,6 +172,17 @@ using (var rt = new Runtime())
     Check(abi.Contains("\"total\"") && abi.Contains("\"seen\""), "real field names " + abi);
     Check(rt.Controls().Any(c => c.Kind == Status.ControlUpgraded), "upgraded notice");
 }
+using (var rt = new Runtime()) // an .attoabi file says whether the actor replies
+{
+    string Abi(string name) => Path.Combine(images, name + ".attoabi");
+    var a = rt.SpawnNative("a", Image("adds_field", manifest: Abi("adds_field")));
+    Check(rt.Call(a, "Message", 1L) == new Reply("Reply", 1006L), "reply from .attoabi");
+    var silent = Image("v1", manifest: Abi("silent"));
+    var b = rt.SpawnNative("b", silent);
+    Expect(Status.NoReply, () => rt.Call(b, "Message", 1L), "a silent actor does not reply");
+    Expect(Status.InvalidArg, () => rt.SpawnNative("c", silent, reply: "Total"), "a reply it cannot send");
+    Expect(Status.AbiMismatch, () => Image("v1", manifest: Abi("adds_field")), "wrong .attoabi");
+}
 using (var rt = new Runtime())
 {
     var native = Compiled(rt);

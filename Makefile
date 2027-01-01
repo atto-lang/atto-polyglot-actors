@@ -55,14 +55,14 @@ endif
 
 images: $(IMAGES)/.built
 
-$(IMAGES)/.built: src/tests/native_image_fixture.c src/native_image_stub.c src/include/atto/native_image.h src/tests/adds_field.manifest Makefile
+$(IMAGES)/.built: src/tests/native_image_fixture.c src/native_image_stub.c src/include/atto/native_image.h src/tests/adds_field.manifest $(wildcard src/tests/*.attoabi) Makefile
 	rm -rf $(IMAGES) && mkdir -p $(IMAGES)
 	for v in $(IMAGE_VARIANTS); do \
 	  $(IMAGE_CC) -DIMAGE=$${v#*=} src/tests/native_image_fixture.c src/native_image_stub.c \
 	    -o $(IMAGES)/$${v%=*}.image || exit 1; done
 	$(IMAGE_CC) $(ALLOW_UNDEFINED) -DIMAGE=1 src/tests/native_image_fixture.c -o $(IMAGES)/unstubbed.image
 	(shasum -a 256 $(IMAGES)/v1.image || sha256sum $(IMAGES)/v1.image) 2>/dev/null | cut -d' ' -f1 > $(IMAGES)/v1.sha256
-	cp src/tests/adds_field.manifest $(IMAGES)/
+	cp src/tests/adds_field.manifest src/tests/*.attoabi $(IMAGES)/
 	touch $@
 
 $(BUILD)/test_native_image: src/tests/test_native_image.c $(STLIB)

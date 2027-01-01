@@ -172,6 +172,103 @@ static void test_manifest(void) {
     atto_native_image_release(adds);
 }
 
+/* Files the compilers wrote for actors with the same shape as these images. */
+static uint32_t read_abi(const char *name, char out[2048]) {
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%s.attoabi", dir, name);
+    FILE *f = fopen(path, "r");
+    if (!f) { fprintf(stderr, "cannot read %s\n", path); exit(1); }
+    size_t n = fread(out, 1, 2048, f);
+    fclose(f);
+    CHECK(n > 0 && n < 2048);
+    return (uint32_t)n;
+}
+static atto_native_image *described(const char *name, const char *abi) {
+    char text[2048];
+    uint32_t n = read_abi(abi, text);
+    atto_native_image *image = load(name);
+    EQ(atto_native_image_describe(image, text, n), ATTO_OK);
+    return image;
+}
+
+static void test_attoabi(void) {
+    static const char *const names[] = {"adds_field", "rescales", "frozen"};
+    char text[2049];
+    for (size_t i = 0; i < sizeof names / sizeof *names; ++i) {
+        uint32_t n = read_abi(names[i], text);
+        atto_native_image *image = load(names[i]);
+        int accepted = 0;
+        for (uint32_t at = 0; at < n; ++at) {              /* exact-size copies let ASan see an overread */
+            char *part = malloc(n);
+            memcpy(part, text, n);
+            for (int bit = 0; bit < 8; ++bit) {
+                part[at] = (char)(text[at] ^ 1 << bit);
+                accepted += atto_native_image_describe(image, part, n) != ATTO_E_ABI_MISMATCH;
+            }
+            free(part);
+            part = malloc(at ? at : 1);
+            memcpy(part, text, at);
+            accepted += atto_native_image_describe(image, part, at) != ATTO_E_ABI_MISMATCH;
+            free(part);
+        }
+        text[n] = '\n';
+        accepted += atto_native_image_describe(image, text, n + 1) != ATTO_E_ABI_MISMATCH;
+        EQ(accepted, 0);
+        for (size_t j = 0; j < sizeof names / sizeof *names; ++j) {
+            char other[2048];
+            if (j == i) continue;
+            uint32_t m = read_abi(names[j], other);
+            EQ(atto_native_image_describe(image, other, m), ATTO_E_ABI_MISMATCH);
+        }
+        EQ(atto_native_image_describe(image, text, n), ATTO_OK);
+        EQ(atto_native_image_describe(image, text, n), ATTO_E_INVALID_ARG);
+        atto_native_image_release(image);
+    }
+
+    /* The file says that the actor replies, so the caller need not. */
+    world w = begin();
+    atto_native_image *adds = described("adds_field", "adds_field"), *silent = described("v1", "silent"),
+                      *v1 = load("v1"), *quiet_doubles = described("doubles", "silent");
+    atto_actor_id a = 0, b = 0;
+    atto_ask_id k;
+    char json[1024], type[16];
+    uint8_t bytes[8];
+    uint32_t n;
+    int32_t outcome = 1;
+    EQ(atto_native_spawn(w.host, adds, "a", NULL, &a), ATTO_OK);
+    EQ(atto_actor_abi_json(w.sys, a, json, sizeof json, &n), ATTO_OK);
+    CHECK(strstr(json, "\"Message\":\"i64\"") && strstr(json, "\"Reply\":\"i64\"") && strstr(json, "\"seen\""));
+    atto_encode_i64(3, bytes);
+    EQ(atto_ask(w.sys, a, "Message", bytes, 8, &k), ATTO_OK);
+    pump(w);
+    EQ(atto_ask_poll(w.sys, k, &outcome, type, sizeof type, NULL, bytes, sizeof bytes, NULL), ATTO_OK);
+    EQ(outcome, ATTO_OK);
+    CHECK(strcmp(type, "Reply") == 0);
+    EQ(atto_decode_i64(bytes), 3006);
+
+    /* One that never sends cannot be given a reply, and never makes one up. */
+    EQ(atto_native_spawn(w.host, silent, "b", &REPLIES, &b), ATTO_E_INVALID_ARG);
+    atto_native_options o = REPLIES;
+    o.reply_type = NULL;
+    EQ(atto_native_spawn(w.host, silent, "b", &o, &b), ATTO_OK);
+    int64_t reply = 0;
+    EQ(ask(w, b, 1, &reply), ATTO_E_NO_REPLY);
+
+    /* New code that no longer replies: the state moves on, the ask says so. */
+    atto_actor_id c = spawn(w, v1);
+    EQ(total(w, c, 5), 5);
+    EQ(atto_native_publish(w.host, c, quiet_doubles), ATTO_OK);
+    EQ(ask(w, c, 5, &reply), ATTO_E_NO_REPLY);
+    EQ(state(w, c), ATTO_ACTOR_RUNNING);
+    EQ(atto_native_publish(w.host, c, v1), ATTO_OK);
+    EQ(total(w, c, 0), 15);
+    end(w);
+    atto_native_image_release(adds);
+    atto_native_image_release(silent);
+    atto_native_image_release(v1);
+    atto_native_image_release(quiet_doubles);
+}
+
 static void test_messages_and_names(void) {
     world w = begin();
     atto_native_image *v1 = load("v1");
@@ -371,6 +468,7 @@ int main(int argc, char **argv) {
     dir = argv[1];
     test_loading();
     test_manifest();
+    test_attoabi();
     test_messages_and_names();
     test_faults();
     test_publish();

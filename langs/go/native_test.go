@@ -88,6 +88,32 @@ func TestNativeCallsSwapAndMigration(t *testing.T) {
 	}
 }
 
+func TestAttoabiSaysWhetherItReplies(t *testing.T) {
+	rt := newRT(t, 64<<20)
+	abi := func(image, name string) *NativeImage {
+		return load(t, image, ImageOptions{Manifest: images + "/" + name + ".attoabi"})
+	}
+	a, err := rt.SpawnNative("a", abi("adds_field", "adds_field"), NativeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := rt.Call(a, "Message", EncodeI64(1))
+	if err != nil || r.Type != "Reply" || DecodeI64(r.Payload) != 1006 {
+		t.Fatalf("%v, %v", r, err)
+	}
+	silent := abi("v1", "silent")
+	b, err := rt.SpawnNative("b", silent, NativeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Call(b, "Message", EncodeI64(1)); status(err) != NoReply {
+		t.Fatalf("silent actor: %v", err)
+	}
+	if _, err := rt.SpawnNative("c", silent, NativeOptions{Reply: "Total"}); status(err) != InvalidArg {
+		t.Fatalf("a reply it cannot send: %v", err)
+	}
+}
+
 func TestGoActorTalksToCompiledOne(t *testing.T) {
 	rt := newRT(t, 64<<20)
 	native := compiled(t, rt, "Total")

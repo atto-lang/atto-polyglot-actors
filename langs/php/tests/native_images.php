@@ -38,6 +38,16 @@ check(array_column($fields, 'name') === ['total', 'seen'], 'real field names');
 check(in_array(4, $kinds($rt), true), 'upgraded notice');
 $rt->close();
 
+$rt = new Runtime(); // an .attoabi file says whether the actor replies
+$a = $rt->spawnNative('a', $load('adds_field', null, "$images/adds_field.attoabi"));
+check($rt->call($a, 'Message', 1) === ['type' => 'Reply', 'value' => 1006], 'reply from .attoabi');
+$silent = $load('v1', null, "$images/silent.attoabi");
+$b = $rt->spawnNative('b', $silent);
+expect(Status::NO_REPLY, fn() => $rt->call($b, 'Message', 1), 'a silent actor does not reply');
+expect(Status::INVALID_ARG, fn() => $rt->spawnNative('c', $silent, 'Message', 'Total'), 'a reply it cannot send');
+expect(Status::ABI_MISMATCH, fn() => $load('v1', null, "$images/adds_field.attoabi"), 'wrong .attoabi');
+$rt->close();
+
 $rt = new Runtime();
 $native = $counter($rt); $seen = [];
 $p = (new Protocol())->receives('Go', 'i64')->receives('Total', 'i64')->sends('Add', 'i64');

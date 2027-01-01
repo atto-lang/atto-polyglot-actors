@@ -20,9 +20,9 @@ static atto_native_image *load(const char *dir, const char *name) {
     snprintf(path, sizeof path, "%s/%s.image", dir, name);
     atto_status st = atto_native_image_load(path, NULL, "Counter", &image);
     if (st != ATTO_OK) { fprintf(stderr, "%s: %s\n", path, atto_status_name(st)); exit(1); }
-    /* Each image comes with the manifest its compiler wrote. */
+    /* Each image comes with both files its compiler wrote. Use them in turn. */
     char manifest[4096];
-    snprintf(path, sizeof path, "%s/%s.manifest", dir, name);
+    snprintf(path, sizeof path, "%s/%s.%s", dir, name, loaded_count % 2 ? "manifest" : "attoabi");
     FILE *f = fopen(path, "r");
     NEED(f != NULL);
     size_t n = fread(manifest, 1, sizeof manifest, f);
