@@ -53,6 +53,8 @@ compiler wrote to `atto_native_image_describe` right after loading:
   sends is refused.
 - If a later image, or its file, says it no longer replies, asks settle as
   `ATTO_E_NO_REPLY`.
+- An actor spawned without a reply never gets one, even if a later image
+  replies. Spawn a new actor for that.
 
 The host compares the whole file with the loaded image and refuses any
 difference. Only an image from an older compiler does not record `replies`, so

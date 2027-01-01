@@ -316,6 +316,30 @@ static void test_traits(void) {
     atto_native_image_release(v1);
 }
 
+/* Tables found in a library the image links to are not the image's. */
+static void test_foreign_tables(void) {
+    world w = begin();
+    atto_native_image *image = load("links_foreign");
+    EQ(total(w, spawn(w, image), 5), 5);
+    end(w);
+    atto_native_image_release(image);
+}
+
+/* An actor spawned without a reply never gets one, whatever the next image says. */
+static void test_reply_type_is_fixed(void) {
+    world w = begin();
+    atto_native_image *silent = load("says_silent"), *replies = load("says_replies");
+    const atto_native_options options = {.size = sizeof options, .message_type = "Add"};
+    atto_actor_id a = 0;
+    int64_t reply = 0;
+    EQ(atto_native_spawn(w.host, silent, "a", &options, &a), ATTO_OK);
+    EQ(atto_native_publish(w.host, a, replies), ATTO_OK);
+    EQ(ask(w, a, 5, &reply), ATTO_E_NO_REPLY);
+    end(w);
+    atto_native_image_release(silent);
+    atto_native_image_release(replies);
+}
+
 static void test_messages_and_names(void) {
     world w = begin();
     atto_native_image *v1 = load("v1");
@@ -517,6 +541,8 @@ int main(int argc, char **argv) {
     test_manifest();
     test_attoabi();
     test_traits();
+    test_foreign_tables();
+    test_reply_type_is_fixed();
     test_messages_and_names();
     test_faults();
     test_publish();

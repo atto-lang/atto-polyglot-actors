@@ -217,10 +217,15 @@ static void *open_copy(const uint8_t *bytes, size_t size) {
     return library;
 }
 
-static void *symbol(void *library, const char *format, const char *type) {
+/* dlsym also searches what an image links to. Only the image's own symbols
+ * count: NULL for one that is not in the same file as its bind symbol. */
+static void *symbol(void *library, const void *bind, const char *format, const char *type) {
     char name[160];
     snprintf(name, sizeof name, format, type);
-    return dlsym(library, name);
+    void *found = dlsym(library, name);
+    Dl_info of_found, of_bind;
+    if (!found || !dladdr(found, &of_found) || !dladdr(bind, &of_bind)) return NULL;
+    return of_found.dli_fbase == of_bind.dli_fbase ? found : NULL;
 }
 
 static int blocks_ok(const blocks *m) {
@@ -238,16 +243,15 @@ static int blocks_ok(const blocks *m) {
 }
 
 static atto_status inspect(void *library, const char *type, atto_native_image *image) {
-    const uint64_t *words = symbol(library, "atto_actor_%s_abi_v1", type);
-    const uint64_t *table = symbol(library, "atto_actor_%s_fields_v1", type);
-    void *init = symbol(library, "oreslang_actor_%s_init", type);
-    void *message = symbol(library, "oreslang_actor_%s_on_message", type);
-    void *bind = dlsym(library, ATTO_IMAGE_BIND_SYMBOL);
     /* Without its own bind symbol an image may already have found another
-     * runtime's functions. dlsym also searches what an image links to. */
-    Dl_info of_bind, of_abi;
-    if (!words || !table || !init || !message || !bind || !dladdr(bind, &of_bind) || !dladdr(words, &of_abi)
-        || of_bind.dli_fbase != of_abi.dli_fbase) return ATTO_E_ABI_MISMATCH;
+     * runtime's functions. */
+    void *bind = dlsym(library, ATTO_IMAGE_BIND_SYMBOL);
+    if (!bind) return ATTO_E_ABI_MISMATCH;
+    const uint64_t *words = symbol(library, bind, "atto_actor_%s_abi_v1", type);
+    const uint64_t *table = symbol(library, bind, "atto_actor_%s_fields_v1", type);
+    void *init = symbol(library, bind, "oreslang_actor_%s_init", type);
+    void *message = symbol(library, bind, "oreslang_actor_%s_on_message", type);
+    if (!words || !table || !init || !message) return ATTO_E_ABI_MISMATCH;
 
     memcpy(&image->abi, words, sizeof image->abi);
     const descriptor *abi = &image->abi;
@@ -263,12 +267,12 @@ static atto_status inspect(void *library, const char *type, atto_native_image *i
     }
     /* Optional, and absent from older images: size in bytes, then whether the
      * actor replies. A longer table has traits this host does not know. */
-    const uint64_t *traits = symbol(library, "atto_actor_%s_traits_v1", type);
+    const uint64_t *traits = symbol(library, bind, "atto_actor_%s_traits_v1", type);
     if (traits) {
         if (traits[0] < 2 * sizeof *traits || traits[0] % sizeof *traits || traits[1] > 1) return ATTO_E_ABI_MISMATCH;
         image->replies = (int)traits[1];
     }
-    image->blocks = symbol(library, "atto_actor_%s_migrations_v1", type);
+    image->blocks = symbol(library, bind, "atto_actor_%s_migrations_v1", type);
     if (!blocks_ok(image->blocks)) return ATTO_E_ABI_MISMATCH;
 
     char protocol[200];
