@@ -207,7 +207,7 @@ ATTO_API atto_status atto_actor_stop(atto_system *sys, atto_actor_id actor);
 ATTO_API atto_status atto_actor_state(atto_system *sys, atto_actor_id actor, int32_t *out_state);
 /*
  * Hot upgrade (chapter 27 §3). next.schema_version must be greater than the
- * current one. An upgrade does not lose mail that only the current
+ * current one. An upgrade never discards mail that only the current
  * protocol can read:
  *  - queued messages run on the current protocol up to and including the last
  *    such message, also one sent by a turn that had not ended yet;
@@ -216,6 +216,10 @@ ATTO_API atto_status atto_actor_state(atto_system *sys, atto_actor_id actor, int
  * Otherwise it returns ATTO_E_PROTOCOL if the next one cannot, and
  * ATTO_E_MAILBOX_FULL if only the next one can: try again after the upgrade.
  * So a host must keep using the current handler until the MIGRATE turn.
+ * That handler can get these errors too, also when it sends to its own actor.
+ * A binding that turns them into an uncaught exception fails the actor.
+ * The upgrade does not wait for wake tickets: a wake whose type the next
+ * protocol cannot read returns ATTO_E_PROTOCOL, and the ticket stays live.
  * Ending that turn with ATTO_OK commits the new protocol; any other outcome
  * restores the heap byte-for-byte and keeps the old protocol and all mail.
  */

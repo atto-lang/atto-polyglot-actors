@@ -10,6 +10,7 @@ import ctypes as C
 import os
 import struct
 import sys
+import threading
 
 ABI_MAJOR = 1
 
@@ -514,6 +515,7 @@ class Runtime:
         self._handlers, self._protocols = {}, {}
         self._native = None  # created with the first native actor
         self._pending = {}  # actor -> (handler, protocol) that waits for its MIGRATE turn
+        self._upgrading = threading.Lock()  # another thread may take the MIGRATE turn at once
         self._previous = {}  # actor -> (handler, protocol) to restore if a migration rolls back
 
     def close(self):
@@ -579,11 +581,13 @@ class Runtime:
         a send that only one of the two protocols can read raises AttoError."""
         if isinstance(self._protocols.get(actor), _NativeKinds):
             raise AttoError(ATTO_E_STATE, "upgrade: use publish() for a native actor")
-        _check(_actor_upgrade(self._s, actor, protocol._p), "upgrade")
-        self._pending[actor] = (handler, protocol)
+        with self._upgrading:
+            _check(_actor_upgrade(self._s, actor, protocol._p), "upgrade")
+            self._pending[actor] = (handler, protocol)
 
     def _begin_migration(self, actor):
-        pending = self._pending.pop(actor, None)
+        with self._upgrading:
+            pending = self._pending.pop(actor, None)
         if pending:
             self._previous[actor] = (self._handlers[actor], self._protocols[actor])
             self._handlers[actor], self._protocols[actor] = pending

@@ -488,6 +488,91 @@ static void test_upgrade_dropped_for_budget(void) {
     atto_system_destroy(s);
 }
 
+/* A protocol with one entry, and an actor that only sends. */
+static atto_protocol *one_entry(const char *recv, const char *rkind, const char *send, const char *skind, int version) {
+    atto_protocol *p; atto_protocol_create(&p);
+    atto_protocol_receives(p, recv, rkind);
+    if (send) atto_protocol_sends(p, send, skind);
+    atto_protocol_state(p, (uint32_t)version);
+    return p;
+}
+
+static atto_actor_id spawn_one(atto_system *s, atto_protocol *p) {
+    atto_actor_id id = 0;
+    EQ(atto_actor_spawn(s, "one", "c", p, NULL, 0, 4096, 0, &id), ATTO_OK);
+    atto_protocol_destroy(p);
+    return id;
+}
+
+/* While an upgrade waits, an actor's send is refused by the kind it declares. */
+static void test_upgrade_refusal_looks_at_the_kind(void) {
+    uint8_t eight[8] = {0};
+    for (int only_next = 0; only_next < 2; only_next++) {
+        atto_system *s = new_sys(1 << 20);
+        atto_actor_id a = spawn_one(s, one_entry("Inc", "i64", NULL, NULL, 1));
+        atto_actor_id from = spawn_one(s, one_entry("Go", "unit", "Inc", "f64", 1));
+        atto_turn_id old, sending;
+        EQ(atto_send(s, a, "Inc", eight, 8), ATTO_OK);
+        EQ(atto_send(s, from, "Go", NULL, 0), ATTO_OK);
+        atto_protocol *v2 = one_entry("Inc", only_next ? "f64" : "unit", NULL, NULL, 2);
+        EQ(atto_actor_upgrade(s, a, v2), ATTO_OK);
+        atto_protocol_destroy(v2);
+        EQ(atto_next_turn(s, &old), ATTO_OK);
+        EQ(atto_next_turn(s, &sending), ATTO_OK);
+        EQ(atto_turn_send(s, sending, a, "Inc", eight, 8), only_next ? ATTO_E_MAILBOX_FULL : ATTO_E_PROTOCOL);
+        EQ(atto_turn_end(s, old, ATTO_OK), ATTO_OK);
+        char type[16];
+        CHECK(open_turn(s, &old, type) == ATTO_TURN_MIGRATE);
+        EQ(atto_turn_end(s, old, ATTO_OK), ATTO_OK);
+        EQ(atto_turn_send(s, sending, a, "Inc", eight, 8), only_next ? ATTO_OK : ATTO_E_PROTOCOL);
+        atto_system_destroy(s);
+    }
+}
+
+/* Three turns have sent old mail. MIGRATE comes after the last one ends, in
+ * whatever order they end, and mail for a stopped actor does not hold back another. */
+static void test_upgrade_waits_for_every_sender(void) {
+    static const int order[6][3] = {{0,1,2},{0,2,1},{1,0,2},{1,2,0},{2,0,1},{2,1,0}};
+    uint8_t eight[8] = {0};
+    for (int o = 0; o < 6; o++) for (int stop = 0; stop < 2; stop++) {
+        atto_system *s = new_sys(1 << 20);
+        atto_turn_id sending[3], t; char type[16];
+        atto_actor_id from[3];
+        for (int i = 0; i < 3; i++) {
+            from[i] = spawn_one(s, one_entry("Go", "unit", "Inc", "i64", 1));
+            EQ(atto_send(s, from[i], "Go", NULL, 0), ATTO_OK);
+            EQ(atto_next_turn(s, &sending[i]), ATTO_OK);
+        }
+        atto_actor_id a = spawn_one(s, one_entry("Inc", "i64", NULL, NULL, 1));
+        atto_actor_id other = spawn_one(s, one_entry("Inc", "i64", NULL, NULL, 1));
+        for (int i = 0; i < 3; i++) {
+            EQ(atto_turn_send(s, sending[i], a, "Inc", eight, 8), ATTO_OK);
+            EQ(atto_turn_send(s, sending[i], a, "Inc", eight, 8), ATTO_OK);
+        }
+        atto_protocol *v2 = one_entry("Get", "unit", NULL, NULL, 2);
+        EQ(atto_actor_upgrade(s, a, v2), ATTO_OK);
+        if (stop) EQ(atto_actor_stop(s, a), ATTO_OK);
+        EQ(atto_actor_upgrade(s, other, v2), ATTO_OK);
+        atto_protocol_destroy(v2);
+        CHECK(open_turn(s, &t, type) == ATTO_TURN_MIGRATE);               /* `other` waits for nobody */
+        EQ(atto_turn_end(s, t, ATTO_OK), ATTO_OK);
+        int messages = 0;
+        for (int i = 0; i < 3; i++) {
+            EQ(atto_next_turn(s, &t), ATTO_IDLE);
+            int faults = i == 1;                                          /* a failed turn sends nothing */
+            EQ(atto_turn_end(s, sending[order[o][i]], faults ? ATTO_E_GUEST_FAULT : ATTO_OK), ATTO_OK);
+            for (int m = 0; m < (stop || faults ? 0 : 2); m++, messages++) {
+                CHECK(open_turn(s, &t, type) == ATTO_TURN_MESSAGE);
+                EQ(atto_turn_end(s, t, ATTO_OK), ATTO_OK);
+            }
+        }
+        CHECK(messages == (stop ? 0 : 4));
+        if (stop) EQ(atto_next_turn(s, &t), ATTO_IDLE);
+        else CHECK(open_turn(s, &t, type) == ATTO_TURN_MIGRATE);
+        atto_system_destroy(s);
+    }
+}
+
 static void test_abi_json_and_scalars(void) {
     atto_system *s = new_sys(1 << 20);
     atto_actor_id c = spawn_counter(s, 4096);
@@ -778,6 +863,8 @@ int main(void) {
     test_upgrade_finishes_old_mail();
     test_upgrade_waits_for_staged_mail();
     test_upgrade_dropped_for_budget();
+    test_upgrade_refusal_looks_at_the_kind();
+    test_upgrade_waits_for_every_sender();
     test_abi_json_and_scalars();
     test_concurrent_pumps();
     test_value_codec();

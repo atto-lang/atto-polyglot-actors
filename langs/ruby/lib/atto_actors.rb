@@ -486,6 +486,7 @@ module AttoActors
       @sys = Fiddle::Pointer.new(Native.u64(c))
       @handlers, @protocols, @previous = {}, {}, {}
       @pending = {} # actor => [handler, protocol] that waits for its MIGRATE turn
+      @upgrading = Mutex.new # another thread may take the MIGRATE turn at once
       @native = nil # created with the first compiled actor
     end
 
@@ -550,12 +551,14 @@ module AttoActors
     def upgrade(actor, protocol, &handler)
       raise AttoError.new(S[:ATTO_E_STATE], "upgrade: use publish for a native actor") if native?(actor)
 
-      Native.check(Native.call(:atto_actor_upgrade, @sys, actor, protocol.ptr), "upgrade")
-      @pending[actor] = [handler, protocol]
+      @upgrading.synchronize do
+        Native.check(Native.call(:atto_actor_upgrade, @sys, actor, protocol.ptr), "upgrade")
+        @pending[actor] = [handler, protocol]
+      end
     end
 
     def begin_migration(actor) # :nodoc:
-      pending = @pending.delete(actor) or return
+      pending = @upgrading.synchronize { @pending.delete(actor) } or return
       @previous[actor] = [@handlers[actor], @protocols[actor]]
       @handlers[actor], @protocols[actor] = pending
     end

@@ -67,7 +67,7 @@ them all. So the core is the only implementation of the contract:
   ffi-boundary v1's "callbacks unsupported" rule.
 - **Wake tickets**: background work (threads, timers, I/O callbacks, BEAM
   processes) resumes an actor only by one-shot mail, never by touching its heap.
-- **Hot upgrade**: an upgrade does not lose mail that only the old protocol can read.
+- **Hot upgrade**: an upgrade never discards mail that only the old protocol can read.
   The old handler runs queued mail up to the last such message. Then comes a
   MIGRATE turn, and the new handler takes over. Meanwhile, a send that only one of the
   two protocols can read returns an error. If the MIGRATE turn fails, the heap is
