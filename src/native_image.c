@@ -217,10 +217,15 @@ static void *open_copy(const uint8_t *bytes, size_t size) {
     return library;
 }
 
-static void *symbol(void *library, const char *format, const char *type) {
+/* dlsym also searches what an image links to. Only the image's own symbols
+ * count: NULL for one that is not in the same file as its bind symbol. */
+static void *symbol(void *library, const void *bind, const char *format, const char *type) {
     char name[160];
     snprintf(name, sizeof name, format, type);
-    return dlsym(library, name);
+    void *found = dlsym(library, name);
+    Dl_info of_found, of_bind;
+    if (!found || !dladdr(found, &of_found) || !dladdr(bind, &of_bind)) return NULL;
+    return of_found.dli_fbase == of_bind.dli_fbase ? found : NULL;
 }
 
 static int blocks_ok(const blocks *m) {
@@ -238,16 +243,15 @@ static int blocks_ok(const blocks *m) {
 }
 
 static atto_status inspect(void *library, const char *type, atto_native_image *image) {
-    const uint64_t *words = symbol(library, "atto_actor_%s_abi_v1", type);
-    const uint64_t *table = symbol(library, "atto_actor_%s_fields_v1", type);
-    void *init = symbol(library, "oreslang_actor_%s_init", type);
-    void *message = symbol(library, "oreslang_actor_%s_on_message", type);
-    void *bind = dlsym(library, ATTO_IMAGE_BIND_SYMBOL);
     /* Without its own bind symbol an image may already have found another
-     * runtime's functions. dlsym also searches what an image links to. */
-    Dl_info of_bind, of_abi;
-    if (!words || !table || !init || !message || !bind || !dladdr(bind, &of_bind) || !dladdr(words, &of_abi)
-        || of_bind.dli_fbase != of_abi.dli_fbase) return ATTO_E_ABI_MISMATCH;
+     * runtime's functions. */
+    void *bind = dlsym(library, ATTO_IMAGE_BIND_SYMBOL);
+    if (!bind) return ATTO_E_ABI_MISMATCH;
+    const uint64_t *words = symbol(library, bind, "atto_actor_%s_abi_v1", type);
+    const uint64_t *table = symbol(library, bind, "atto_actor_%s_fields_v1", type);
+    void *init = symbol(library, bind, "oreslang_actor_%s_init", type);
+    void *message = symbol(library, bind, "oreslang_actor_%s_on_message", type);
+    if (!words || !table || !init || !message) return ATTO_E_ABI_MISMATCH;
 
     memcpy(&image->abi, words, sizeof image->abi);
     const descriptor *abi = &image->abi;
@@ -263,12 +267,12 @@ static atto_status inspect(void *library, const char *type, atto_native_image *i
     }
     /* Optional, and absent from older images: size in bytes, then whether the
      * actor replies. A longer table has traits this host does not know. */
-    const uint64_t *traits = symbol(library, "atto_actor_%s_traits_v1", type);
+    const uint64_t *traits = symbol(library, bind, "atto_actor_%s_traits_v1", type);
     if (traits) {
         if (traits[0] < 2 * sizeof *traits || traits[0] % sizeof *traits || traits[1] > 1) return ATTO_E_ABI_MISMATCH;
         image->replies = (int)traits[1];
     }
-    image->blocks = symbol(library, "atto_actor_%s_migrations_v1", type);
+    image->blocks = symbol(library, bind, "atto_actor_%s_migrations_v1", type);
     if (!blocks_ok(image->blocks)) return ATTO_E_ABI_MISMATCH;
 
     char protocol[200];
@@ -471,8 +475,14 @@ static int block_names(const block *e, const atto_native_image *image, uint32_t 
     return 1;
 }
 
+static int same_state(const atto_native_image *a, const atto_native_image *b) {
+    return a->abi.state_schema == b->abi.state_schema && a->abi.field_count == b->abi.field_count;
+}
+
 static int make_plan(const atto_native_image *from, const atto_native_image *to, plan *p) {
-    for (uint64_t reverse = 0; reverse < 2; ++reverse) {
+    /* Blocks convert between schemas. The same schema keeps its values. */
+    const int same = same_state(from, to);
+    for (uint64_t reverse = 0; !same && reverse < 2; ++reverse) {
         const blocks *m = reverse ? from->blocks : to->blocks;
         for (uint64_t b = 0; m && b < m->count; ++b) {
             const block *e = &m->entries[b];
@@ -518,6 +528,9 @@ typedef struct actor {
     plan plan;
     uint32_t version;                   /* core schema version; only ever grows */
     char *message_type, *reply_type;
+    int caller_named_reply;             /* the only way to know for an image that does not say */
+    char *names[MAX_FIELDS];            /* of the current fields, NULL for a generated name */
+    char *new_reply, *new_names[MAX_FIELDS]; /* replace the ones above when pending is committed */
 } actor;
 
 /* mu guards the list and every actor in it. It may be held while calling the
@@ -529,11 +542,21 @@ struct atto_native_host {
     size_t count, sweep_at;
 };
 
+static void free_names(char *names[MAX_FIELDS]) {
+    for (uint32_t i = 0; i < MAX_FIELDS; ++i) { free(names[i]); names[i] = NULL; }
+}
+static int copy_names(char *to[MAX_FIELDS], const char *const *from, uint64_t count) {
+    for (uint64_t i = 0; i < count; ++i) if (from[i] && !(to[i] = copy(from[i]))) return 0;
+    return 1;
+}
 static void actor_free(actor *a) {
     atto_native_image_release(a->image);
     atto_native_image_release(a->pending);
     free(a->message_type);
     free(a->reply_type);
+    free(a->new_reply);
+    free_names(a->names);
+    free_names(a->new_names);
     free(a);
 }
 
@@ -577,6 +600,7 @@ void atto_native_host_destroy(atto_native_host *h) {
     free(h);
 }
 
+/* A NULL name becomes a generated one. */
 static atto_status build_protocol(const atto_native_image *image, uint32_t version, const char *message,
                                   const char *reply, const char *const *names, atto_protocol **out) {
     atto_protocol *p;
@@ -586,12 +610,10 @@ static atto_status build_protocol(const atto_native_image *image, uint32_t versi
     if (st == ATTO_OK && reply) st = atto_protocol_sends(p, reply, "i64");
     if (st == ATTO_OK) st = atto_protocol_state(p, version);
     if (st == ATTO_OK) st = atto_protocol_on_start(p, "unit");
-    if (!names && image->names[0]) names = (const char *const *)image->names;
     for (uint32_t i = 0; st == ATTO_OK && i < image->abi.field_count; ++i) {
         char generated[32];
         snprintf(generated, sizeof generated, "field_%016" PRIx64, image->fields[i].name);
-        if (names && (!names[i] || fnv1a64(names[i]) != image->fields[i].name)) st = ATTO_E_INVALID_ARG;
-        else st = atto_protocol_field(p, names ? names[i] : generated, "i64", i * 8);
+        st = atto_protocol_field(p, names[i] ? names[i] : generated, "i64", i * 8);
     }
     if (st != ATTO_OK) { atto_protocol_destroy(p); return st; }
     *out = p;
@@ -605,15 +627,19 @@ atto_status atto_native_spawn(atto_native_host *h, atto_native_image *image, con
     const char *message = o.message_type ? o.message_type : "Message";
     const char *reply = !o.reply_type && image->replies == 1 ? "Reply" : o.reply_type;
     if (reply && image->replies == 0) return ATTO_E_INVALID_ARG;
+    for (uint64_t i = 0; o.field_names && i < image->abi.field_count; ++i)
+        if (!o.field_names[i] || fnv1a64(o.field_names[i]) != image->fields[i].name) return ATTO_E_INVALID_ARG;
+    const char *const *names = o.field_names ? o.field_names : (const char *const *)image->names;
     actor *a = calloc(1, sizeof *a);
     if (!a) return ATTO_E_NO_MEMORY;
     a->image = retain(image);
     a->version = 1;
     a->message_type = copy(message);
     a->reply_type = reply ? copy(reply) : NULL;
+    a->caller_named_reply = o.reply_type != NULL;
     atto_protocol *p = NULL;
-    atto_status st = !a->message_type || (reply && !a->reply_type) ? ATTO_E_NO_MEMORY
-        : build_protocol(image, a->version, message, reply, o.field_names, &p);
+    atto_status st = !a->message_type || (reply && !a->reply_type) || !copy_names(a->names, names, image->abi.field_count)
+        ? ATTO_E_NO_MEMORY : build_protocol(image, a->version, message, reply, names, &p);
     if (st == ATTO_OK) {
         /* Another thread may be handed the START turn at once: publish first. */
         pthread_mutex_lock(&h->mu);
@@ -638,18 +664,31 @@ atto_status atto_native_publish(atto_native_host *h, atto_actor_id id, atto_nati
     const descriptor *from = &a->image->abi, *to = &next->abi;
     if (a->pending) { st = ATTO_E_STATE; goto out; }
     if (from->protocol != to->protocol || from->control != to->control) { st = ATTO_E_PROTOCOL; goto out; }
-    if (from->state_schema == to->state_schema && from->field_count == to->field_count) {
+    /* An actor without a reply type gets one with the first code that replies.
+     * That changes its protocol, so it takes a MIGRATE turn. */
+    const int first_reply = !a->reply_type && next->replies == 1;
+    if (!first_reply && same_state(a->image, next)) {
         atto_native_image_release(a->image);
         a->image = retain(next);
         goto out;
     }
     if (a->version == UINT32_MAX || !make_plan(a->image, next, &a->plan)) { st = ATTO_E_STATE; goto out; }
-    atto_protocol *p;
-    st = build_protocol(next, a->version + 1, a->message_type, a->reply_type, NULL, &p);
-    if (st != ATTO_OK) goto out;
-    st = atto_actor_upgrade(h->sys, id, p);
+    /* Fields that stay keep their names if the next image has none. */
+    const char *names[MAX_FIELDS] = {0};
+    for (uint64_t i = 0; i < to->field_count; ++i) {
+        names[i] = next->names[i];
+        for (uint32_t k = 0; !names[i] && k < MAX_FIELDS; ++k)
+            if (a->names[k] && fnv1a64(a->names[k]) == next->fields[i].name) names[i] = a->names[k];
+    }
+    if ((first_reply && !(a->new_reply = copy("Reply"))) || !copy_names(a->new_names, names, to->field_count))
+        st = ATTO_E_NO_MEMORY;
+    atto_protocol *p = NULL;
+    if (st == ATTO_OK)
+        st = build_protocol(next, a->version + 1, a->message_type, first_reply ? a->new_reply : a->reply_type, names, &p);
+    if (st == ATTO_OK) st = atto_actor_upgrade(h->sys, id, p);
     atto_protocol_destroy(p);
     if (st == ATTO_OK) { a->version++; a->pending = retain(next); }
+    else { free(a->new_reply); a->new_reply = NULL; free_names(a->new_names); }
 out:
     pthread_mutex_unlock(&h->mu);
     return st;
@@ -693,8 +732,10 @@ atto_status atto_native_run_turn(atto_native_host *h, atto_turn_id turn) {
         int64_t sent = 0;
         ok = t.starting || atto_turn_message(h->sys, turn, NULL, 0, NULL, bytes, sizeof bytes, NULL) == ATTO_OK;
         ok = ok && run_image(&t, t.starting ? 0 : atto_decode_i64(bytes), &sent);
-        /* reply_type never changes after spawn. New code may not reply any more. */
-        if (ok && !t.starting && a->reply_type && image->replies != 0) {
+        /* Only this actor's MIGRATE turn sets reply_type. New code may not reply any
+         * more. If the image does not say, its 0 may mean nothing: trust the caller. */
+        const int replies = image->replies == 1 || (image->replies < 0 && a->caller_named_reply);
+        if (ok && !t.starting && a->reply_type && replies) {
             atto_encode_i64(sent, bytes);
             st = atto_turn_reply(h->sys, turn, a->reply_type, bytes, sizeof bytes);
             /* An actor that sent plain mail need not accept replies. */
@@ -705,9 +746,19 @@ atto_status atto_native_run_turn(atto_native_host *h, atto_turn_id turn) {
     pthread_mutex_lock(&h->mu);
     st = atto_turn_end(h->sys, turn, ok ? ATTO_OK : ATTO_E_GUEST_FAULT);
     if (kind == ATTO_TURN_MIGRATE) {
-        if (ok && st == ATTO_OK) { atto_native_image_release(a->image); a->image = retain(pending); }
+        if (ok && st == ATTO_OK) {
+            atto_native_image_release(a->image);
+            a->image = retain(pending);
+            if (a->new_reply) { a->reply_type = a->new_reply; a->new_reply = NULL; }
+            free_names(a->names);
+            memcpy(a->names, a->new_names, sizeof a->names);
+            memset(a->new_names, 0, sizeof a->new_names);
+        }
         atto_native_image_release(a->pending);
         a->pending = NULL;
+        free(a->new_reply);
+        a->new_reply = NULL;
+        free_names(a->new_names);
     } else if (!ok) {
         forget(h, id);
     }

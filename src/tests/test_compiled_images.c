@@ -120,6 +120,14 @@ int main(int argc, char **argv) {
     NEED(atto_native_spawn(host, load_only(upgrade, "counter-v1"), "counter", &bare, &alone) == ATTO_OK);
     NEED(total(alone, 5) == 5);
 
+    /* Code without self.send, then an upgrade that has it: the actor starts to
+     * reply and keeps its state. */
+    atto_actor_id quiet = 0;
+    NEED(atto_native_spawn(host, load(running, "counter-silent"), "counter", &bare, &quiet) == ATTO_OK);
+    NEED(ask(quiet, 5, &reply) == ATTO_E_NO_REPLY);
+    NEED(atto_native_publish(host, quiet, load_only(upgrade, "counter-v1")) == ATTO_OK);
+    NEED(total(quiet, 2) == 7);
+
     /* Both compilers check arithmetic. */
     atto_actor_id d = spawn(v1);
     (void)total(d, INT64_MAX);

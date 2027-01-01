@@ -316,6 +316,129 @@ static void test_traits(void) {
     atto_native_image_release(v1);
 }
 
+/* Tables found in a library the image links to are not the image's. */
+static void test_foreign_tables(void) {
+    world w = begin();
+    atto_native_image *image = load("links_foreign");
+    EQ(total(w, spawn(w, image), 5), 5);
+    end(w);
+    atto_native_image_release(image);
+}
+
+/* Ask under the reply name an actor gets when an upgrade adds its first reply. */
+static int32_t ask_reply(world w, atto_actor_id id, int64_t value, int64_t *reply) {
+    uint8_t b[8], out[8];
+    char type[16];
+    atto_ask_id k;
+    int32_t outcome = 1;
+    atto_encode_i64(value, b);
+    EQ(atto_ask(w.sys, id, "Add", b, 8, &k), ATTO_OK);
+    pump(w);
+    EQ(atto_ask_poll(w.sys, k, &outcome, type, sizeof type, NULL, out, sizeof out, NULL), ATTO_OK);
+    if (outcome == ATTO_OK) { CHECK(strcmp(type, "Reply") == 0); *reply = atto_decode_i64(out); }
+    return outcome;
+}
+
+static void test_first_reply(void) {
+    atto_native_image *silent = load("says_silent"), *v1 = load("v1"), *replies = load("says_replies");
+    atto_native_image *converts = load("replies_converts"), *same = load("replies_same_state");
+    const atto_native_options options = {.size = sizeof options, .message_type = "Add"};
+    int64_t reply = 0;
+
+    /* From code known to be silent, and from an older image that does not say. */
+    for (int older = 0; older < 2; ++older) {
+        world w = begin();
+        atto_actor_id a = 0;
+        EQ(atto_native_spawn(w.host, older ? v1 : silent, "a", &options, &a), ATTO_OK);
+        EQ(ask_reply(w, a, 5, &reply), ATTO_E_NO_REPLY);
+
+        /* An ask that is already waiting is answered by the new code. */
+        uint8_t b[8], out[8] = {0};
+        char type[16];
+        atto_ask_id waiting;
+        int32_t outcome = 1;
+        atto_encode_i64(2, b);
+        EQ(atto_ask(w.sys, a, "Add", b, 8, &waiting), ATTO_OK);
+        EQ(atto_native_publish(w.host, a, replies), ATTO_OK);
+        EQ(atto_native_publish(w.host, a, replies), ATTO_E_STATE); /* still pending */
+        pump(w);
+        EQ(atto_ask_poll(w.sys, waiting, &outcome, type, sizeof type, NULL, out, sizeof out, NULL), ATTO_OK);
+        EQ(outcome, ATTO_OK);
+        EQ(atto_decode_i64(out), 7);
+
+        char json[1024];
+        uint32_t length;
+        EQ(atto_actor_abi_json(w.sys, a, json, sizeof json, &length), ATTO_OK);
+        CHECK(strstr(json, "\"Reply\":\"i64\"") != NULL);
+
+        /* Silent and back: the reply stays declared, so these only swap code. */
+        EQ(atto_native_publish(w.host, a, silent), ATTO_OK);
+        EQ(ask_reply(w, a, 1, &reply), ATTO_E_NO_REPLY);
+        EQ(atto_native_publish(w.host, a, replies), ATTO_OK);
+        EQ(ask_reply(w, a, 1, &reply), ATTO_OK);
+        EQ(reply, 9);
+
+        /* Back to an image that does not say: its value may be a filler 0. */
+        EQ(atto_native_publish(w.host, a, v1), ATTO_OK);
+        EQ(ask_reply(w, a, 1, &reply), ATTO_E_NO_REPLY);
+        EQ(atto_native_publish(w.host, a, replies), ATTO_OK);
+        EQ(ask_reply(w, a, 1, &reply), ATTO_OK);
+        EQ(reply, 11);
+        end(w);
+    }
+
+    /* Names given at spawn stay, over a first reply and over new fields. */
+    {
+        world w = begin();
+        const atto_native_options named = {.size = sizeof named, .message_type = "Add",
+                                           .field_names = (const char *const[]){"total"}};
+        atto_native_image *adds = load("adds_field");
+        atto_actor_id a = 0;
+        char json[1024];
+        uint32_t length;
+        EQ(atto_native_spawn(w.host, silent, "a", &named, &a), ATTO_OK);
+        for (int step = 0; step < 2; ++step) {
+            EQ(atto_native_publish(w.host, a, step ? adds : replies), ATTO_OK);
+            pump(w);
+            EQ(atto_actor_abi_json(w.sys, a, json, sizeof json, &length), ATTO_OK);
+            CHECK(strstr(json, "\"total\"") != NULL);
+            CHECK(!strstr(json, "field_2cfadb18d3ecd12a") == !step); /* the new one has no known name */
+        }
+        end(w);
+        atto_native_image_release(adds);
+    }
+
+    /* The same state never runs a block, even if one names the same fields. */
+    world w = begin();
+    atto_actor_id a = 0, b = 0;
+    EQ(atto_native_spawn(w.host, silent, "a", &options, &a), ATTO_OK);
+    EQ(ask_reply(w, a, 5, &reply), ATTO_E_NO_REPLY);
+    EQ(atto_native_publish(w.host, a, same), ATTO_OK);
+    EQ(ask_reply(w, a, 1, &reply), ATTO_OK);
+    EQ(reply, 6);
+
+    /* With new state the block runs, and if it fails the actor stays silent. */
+    EQ(atto_native_spawn(w.host, silent, "b", &options, &b), ATTO_OK);
+    EQ(ask_reply(w, b, 13, &reply), ATTO_E_NO_REPLY);
+    EQ(atto_native_publish(w.host, b, converts), ATTO_OK);
+    EQ(ask_reply(w, b, 1, &reply), ATTO_E_NO_REPLY); /* rolled back: 13 is refused */
+    EQ(atto_native_publish(w.host, b, converts), ATTO_OK);
+    EQ(ask_reply(w, b, 1, &reply), ATTO_OK);
+    EQ(reply, 1401);
+
+    /* Stopping before the turn runs releases what was pending. */
+    atto_actor_id c = 0;
+    EQ(atto_native_spawn(w.host, silent, "c", &options, &c), ATTO_OK);
+    pump(w);
+    EQ(atto_native_publish(w.host, c, replies), ATTO_OK);
+    end(w);
+    atto_native_image_release(silent);
+    atto_native_image_release(v1);
+    atto_native_image_release(replies);
+    atto_native_image_release(converts);
+    atto_native_image_release(same);
+}
+
 static void test_messages_and_names(void) {
     world w = begin();
     atto_native_image *v1 = load("v1");
@@ -517,6 +640,8 @@ int main(int argc, char **argv) {
     test_manifest();
     test_attoabi();
     test_traits();
+    test_foreign_tables();
+    test_first_reply();
     test_messages_and_names();
     test_faults();
     test_publish();

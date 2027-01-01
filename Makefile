@@ -47,21 +47,27 @@ $(BUILD)/test_cpp: src/tests/test_cpp.cpp src/include/atto/actor.hpp $(STLIB)
 # scripts/test-native-images.sh for images from the real compilers.
 IMAGES := $(BUILD)/images
 IMAGE_VARIANTS := v1=1 doubles=2 adds_field=3 renames=4 converts=5 rescales=6 frozen=7 says_replies=8 says_silent=9 \
+  replies_converts=10 replies_same_state=11 \
   bad_magic=20 bad_version=21 bad_flags=22 extra_slots=23 text_mail=24 bad_blocks=25 \
   short_traits=26 bad_traits=27
 IMAGE_CC = $(CC) -std=c11 -Wall -Wextra -Werror -fPIC -shared -Isrc/include
 ifeq ($(UNAME),Darwin)
   ALLOW_UNDEFINED = -undefined dynamic_lookup
+else
+  KEEP_UNUSED = -Wl,--no-as-needed
 endif
 
 images: $(IMAGES)/.built
 
-$(IMAGES)/.built: src/tests/native_image_fixture.c src/native_image_stub.c src/include/atto/native_image.h src/tests/adds_field.manifest $(wildcard src/tests/*.attoabi) Makefile
+$(IMAGES)/.built: src/tests/native_image_fixture.c src/tests/native_image_foreign.c src/native_image_stub.c src/include/atto/native_image.h src/tests/adds_field.manifest $(wildcard src/tests/*.attoabi) Makefile
 	rm -rf $(IMAGES) && mkdir -p $(IMAGES)
 	for v in $(IMAGE_VARIANTS); do \
 	  $(IMAGE_CC) -DIMAGE=$${v#*=} src/tests/native_image_fixture.c src/native_image_stub.c \
 	    -o $(IMAGES)/$${v%=*}.image || exit 1; done
 	$(IMAGE_CC) $(ALLOW_UNDEFINED) -DIMAGE=1 src/tests/native_image_fixture.c -o $(IMAGES)/unstubbed.image
+	$(IMAGE_CC) src/tests/native_image_foreign.c -o "$(CURDIR)/$(IMAGES)/foreign.lib"
+	$(IMAGE_CC) $(KEEP_UNUSED) -DIMAGE=1 src/tests/native_image_fixture.c src/native_image_stub.c \
+	  "$(CURDIR)/$(IMAGES)/foreign.lib" -o $(IMAGES)/links_foreign.image
 	(shasum -a 256 $(IMAGES)/v1.image || sha256sum $(IMAGES)/v1.image) 2>/dev/null | cut -d' ' -f1 > $(IMAGES)/v1.sha256
 	cp src/tests/adds_field.manifest src/tests/*.attoabi $(IMAGES)/
 	touch $@
