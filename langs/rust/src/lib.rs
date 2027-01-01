@@ -438,7 +438,8 @@ pub struct Control {
 struct Slot {
     handler: Handler,
     protocol: Protocol,
-    previous: Option<(Handler, Protocol)>,
+    /// Waits for its MIGRATE turn.
+    pending: Option<(Handler, Protocol)>,
 }
 
 pub struct Runtime {
@@ -488,12 +489,14 @@ impl Runtime {
         let ib = init.encode();
         check(unsafe { sys::atto_actor_spawn(self.raw(), cstr(name)?.as_ptr(), c"rust".as_ptr(), protocol.raw,
                                              ib.as_ptr(), ib.len() as u32, max_heap, 0, &mut id) }, name)?;
-        self.actors.insert(id, Slot { handler: Box::new(handler), protocol, previous: None });
+        self.actors.insert(id, Slot { handler: Box::new(handler), protocol, pending: None });
         Ok(id)
     }
 
-    /// Hot upgrade: `handler` receives the MIGRATE turn first; on failure the core
-    /// restores the heap and this binding restores the previous handler/protocol.
+    /// Hot upgrade. The old handler first finishes mail that only the old protocol can read.
+    /// Then `handler` receives the MIGRATE turn and all later mail. Until then, a send that only
+    /// one of the two protocols can read fails. If the MIGRATE turn fails, the core restores the
+    /// heap and this binding restores the previous handler/protocol.
     pub fn upgrade<F>(&mut self, actor: ActorId, protocol: Protocol, handler: F) -> Result<()>
     where
         F: FnMut(&mut Turn) -> std::result::Result<(), Box<dyn std::error::Error>> + 'static,
@@ -503,9 +506,7 @@ impl Runtime {
         }
         check(unsafe { sys::atto_actor_upgrade(self.raw(), actor, protocol.raw) }, "upgrade")?;
         let slot = self.actors.get_mut(&actor).ok_or(Error { status: status::NO_SUCH_ACTOR, what: "upgrade".into() })?;
-        let old_h = std::mem::replace(&mut slot.handler, Box::new(handler));
-        let old_p = std::mem::replace(&mut slot.protocol, protocol);
-        slot.previous = Some((old_h, old_p));
+        slot.pending = Some((Box::new(handler), protocol));
         Ok(())
     }
 
@@ -600,6 +601,15 @@ impl Runtime {
         tb.truncate(tl as usize);
         let ty = String::from_utf8(tb).unwrap_or_default();
 
+        let mut previous = None;
+        if kind == 1 {
+            if let Some(slot) = self.actors.get_mut(&actor) {
+                if let Some((h, p)) = slot.pending.take() {
+                    previous = Some((std::mem::replace(&mut slot.handler, h), std::mem::replace(&mut slot.protocol, p)));
+                }
+            }
+        }
+
         let sys_arc = &self.sys;
         let outcome = match self.actors.get_mut(&actor) {
             None => status::GUEST_FAULT,
@@ -613,14 +623,10 @@ impl Runtime {
             }
         };
         check(unsafe { sys::atto_turn_end(s, t, outcome) }, "turn_end")?;
-        if kind == 1 {
-            if let Some(slot) = self.actors.get_mut(&actor) {
-                if let Some((h, p)) = slot.previous.take() {
-                    if outcome != status::OK {
-                        slot.handler = h;
-                        slot.protocol = p;
-                    }
-                }
+        if outcome != status::OK {
+            if let (Some((h, p)), Some(slot)) = (previous, self.actors.get_mut(&actor)) {
+                slot.handler = h;
+                slot.protocol = p;
             }
         }
         Ok(true)

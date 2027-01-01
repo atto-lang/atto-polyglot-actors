@@ -104,6 +104,25 @@ check(array_column($rt->controls(), 1) === [Status::CONTROL_ROLLED_BACK, Status:
 $rt->close();
 
 $rt = new Runtime();
+$a = $rt->spawn('a', counterProto(), $counter);
+$rt->send($a, 'Inc', 5);
+$rt->send($a, 'Get');
+$rt->send($a, 'Inc', 2);
+$rt->send($a, 'Get');
+$v2 = (new Protocol())->receives('Get', 'unit')->sends('Value', 'f64')->state(2)
+    ->field('count', 'i64', 0)->field('half', 'f64', 8);
+$rt->upgrade($a, $v2, function (Turn $t): void { // v2 cannot read Inc
+    if ($t->isMigration()) { $t->setF64('half', $t->getI64('count') / 2); }
+    else { $t->reply('Value', $t->getF64('half')); }
+});
+expect(Status::PROTOCOL, fn() => $rt->send($a, 'Inc', 1), 'only the old protocol reads Inc');
+$rt->run();
+check(Codec::decode('i64', $rt->recv()['payload']) === 5, 'mail before the last Inc ran on the old handler');
+check(Codec::decode('f64', $rt->recv()['payload']) === 3.5, 'mail behind it ran on the new handler');
+check(array_column($rt->controls(), 1) === [Status::CONTROL_UPGRADED], 'no old mail was lost');
+$rt->close();
+
+$rt = new Runtime();
 $j = $rt->abiJson($rt->spawn('counter', counterProto(), $counter));
 check(str_contains($j, '"substrate":"zend"') && str_contains($j, '"guest_language":"php"'), 'actor description');
 $rt->close();

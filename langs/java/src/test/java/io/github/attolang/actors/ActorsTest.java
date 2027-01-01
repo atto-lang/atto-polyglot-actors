@@ -110,6 +110,26 @@ public final class ActorsTest {
         }
 
         try (Runtime rt = new Runtime()) {
+            long a = rt.spawn("a", counterProto(), COUNTER);
+            rt.send(a, "Inc", 5L);
+            rt.send(a, "Get", null);
+            rt.send(a, "Inc", 2L);
+            rt.send(a, "Get", null);
+            Protocol v2 = new Protocol().receives("Get", "unit").sends("Value", "f64")
+                .state(2).field("count", "i64", 0).field("half", "f64", 8);
+            rt.upgrade(a, v2, t -> { // v2 cannot read Inc
+                if (t.isMigration()) t.setF64("half", t.getI64("count") / 2.0);
+                else t.reply("Value", t.getF64("half"));
+            });
+            expect(Status.PROTOCOL, () -> rt.send(a, "Inc", 1L), "only the old protocol reads Inc");
+            rt.run();
+            check(Codec.i64(rt.recv().payload()) == 5, "mail before the last Inc ran on the old handler");
+            check(Codec.f64(rt.recv().payload()) == 3.5, "mail behind it ran on the new handler");
+            check(rt.controls().stream().map(Runtime.Control::kind).toList()
+                .equals(List.of(Status.CONTROL_UPGRADED)), "no old mail was lost");
+        }
+
+        try (Runtime rt = new Runtime()) {
             String j = rt.abiJson(rt.spawn("counter", counterProto(), COUNTER));
             check(j.contains("\"substrate\":\"jvm\"") && j.contains("\"guest_language\":\"java\""), "actor description");
         }

@@ -130,7 +130,7 @@ protocol(Spec) ->
 new() -> new(<<"beam">>, 64 bsl 20).
 new(Substrate, TenantBudget) ->
     S = check(atto_actors_nif:system_create(?ABI_MAJOR, Substrate, TenantBudget), system_create),
-    #{sys => S, actors => #{}, previous => #{}}.
+    #{sys => S, actors => #{}, pending => #{}}.  % pending: waits for its MIGRATE turn
 
 close(#{sys := S}) -> atto_actors_nif:system_destroy(S).
 
@@ -142,13 +142,15 @@ spawn(Rt = #{sys := S, actors := A}, Name, Proto = #{ptr := P}, Handler, MaxHeap
     Id = check(atto_actors_nif:actor_spawn(S, Name, P, InitBin, MaxHeap, 0), {spawn, Name}),
     {Id, Rt#{actors := A#{Id => {Handler, Proto}}}}.
 
-%% Hot upgrade: Handler gets the MIGRATE turn first; on failure the core restores
-%% the heap and run_once/1 restores the previous handler/protocol.
+%% Hot upgrade. The old handler first finishes mail that only the old protocol can read.
+%% Then Handler gets the MIGRATE turn and all later mail. Until then, a send that only one
+%% of the two protocols can read fails. If the MIGRATE turn fails, the core restores the
+%% heap and the old handler/protocol stay.
 upgrade(#{actors := A}, Id, _, _) when element(1, map_get(Id, A)) =:= native ->
     erlang:error({atto, state, {upgrade, use_publish}});
-upgrade(Rt = #{sys := S, actors := A, previous := Pv}, Id, Proto = #{ptr := P}, Handler) ->
+upgrade(Rt = #{sys := S, pending := Pd}, Id, Proto = #{ptr := P}, Handler) ->
     check(atto_actors_nif:actor_upgrade(S, Id, P), upgrade),
-    Rt#{actors := A#{Id => {Handler, Proto}}, previous := Pv#{Id => maps:get(Id, A)}}.
+    Rt#{pending := Pd#{Id => {Handler, Proto}}}.
 
 %% ---- compiled Atto actors ----------------------------------------------------------
 
@@ -271,15 +273,20 @@ run_once(Rt = #{sys := S, actors := A}) ->
 run_turn({native, _}, Rt, #{sys := S, t := T}) ->
     check(atto_actors_nif:native_run_turn(S, T), native_run_turn),
     {true, Rt};
-run_turn({Handler, Proto}, Rt = #{actors := A, previous := Pv}, Turn = #{sys := S, t := T, self := Self, kind := Kind}) ->
+run_turn(Current, Rt = #{actors := A, pending := Pd}, Turn = #{self := Self, kind := 1}) ->
+    {Next, Pd1} = case maps:take(Self, Pd) of error -> {Current, Pd}; Taken -> Taken end,
+    case run_handler(Next, Turn) of
+        ?OK -> {true, Rt#{actors := A#{Self => Next}, pending := Pd1}};
+        _ -> {true, Rt#{pending := Pd1}}
+    end;
+run_turn(Current, Rt, Turn) ->
+    run_handler(Current, Turn),
+    {true, Rt}.
+
+run_handler({Handler, Proto}, Turn = #{sys := S, t := T}) ->
     Outcome = try Handler(Turn#{protocol => Proto}), ?OK catch _:_ -> ?GUEST_FAULT end,
     check(atto_actors_nif:turn_end(S, T, Outcome), turn_end),
-    Rt1 = case {Kind, maps:take(Self, Pv)} of
-              {1, {Prev, Pv1}} when Outcome =/= ?OK -> Rt#{actors := A#{Self => Prev}, previous := Pv1};
-              {1, {_, Pv1}} -> Rt#{previous := Pv1};
-              _ -> Rt
-          end,
-    {true, Rt1}.
+    Outcome.
 
 %% Runs until idle: {TurnsRun, Rt}.
 run(Rt) -> run(Rt, 0).

@@ -5,6 +5,7 @@ import java.lang.foreign.MemorySegment;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -83,6 +84,7 @@ public final class Runtime implements AutoCloseable {
     final Map<Long, Protocol> protocols = new ConcurrentHashMap<>();
     private final Map<Long, Handler> handlers = new ConcurrentHashMap<>();
     private final Map<Long, Object[]> previous = new ConcurrentHashMap<>();
+    private final Map<Long, Object[]> pending = new HashMap<>(); // waits for its MIGRATE turn; guarded by itself
     private final Set<Long> natives = ConcurrentHashMap.newKeySet(); // compiled actors
     private volatile MemorySegment nativeHost;                       // created with the first one
     private boolean closed;
@@ -123,13 +125,26 @@ public final class Runtime implements AutoCloseable {
         }
     }
 
-    /** Hot upgrade: h receives the MIGRATE turn first, then all later mail. Rolled back with the heap on failure. */
+    /**
+     * Hot upgrade. The old handler first finishes mail that only the old protocol can read. Then h
+     * receives the MIGRATE turn and all later mail. Until then, a send that only one of the two
+     * protocols can read fails. If the MIGRATE turn fails, the old heap and handler stay.
+     */
     public void upgrade(long actor, Protocol next, Handler h) {
         if (natives.contains(actor)) throw new AttoException(Status.STATE, "upgrade: use publish for a native actor");
-        Native.check(Native.call(Native.actorUpgrade, sys, actor, next.ptr), "upgrade");
+        synchronized (pending) { // another thread may take the MIGRATE turn at once
+            Native.check(Native.call(Native.actorUpgrade, sys, actor, next.ptr), "upgrade");
+            pending.put(actor, new Object[] {h, next});
+        }
+    }
+
+    void beginMigration(long actor) {
+        Object[] next;
+        synchronized (pending) { next = pending.remove(actor); }
+        if (next == null) return;
         previous.put(actor, new Object[] {handlers.get(actor), protocols.get(actor)});
-        handlers.put(actor, h);
-        protocols.put(actor, next);
+        handlers.put(actor, (Handler) next[0]);
+        protocols.put(actor, (Protocol) next[1]);
     }
 
     public void send(long to, String type, Object value) {
