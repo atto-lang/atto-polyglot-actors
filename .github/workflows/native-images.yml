@@ -1,0 +1,63 @@
+# Actors from atto-source.llvm and atto-source.cranelift, hot-swapped in this
+# repository's host for every pairing of the two compilers.
+name: native images from both compilers
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - 'src/**'
+      - 'langs/python/**'
+      - 'Makefile'
+      - 'scripts/test-native-images.sh'
+      - '.github/workflows/native-images.yml'
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+    inputs:
+      llvm_ref:
+        description: atto-source.llvm commit or branch (default is the pinned commit)
+      cranelift_ref:
+        description: atto-source.cranelift commit or branch (default is the pinned commit)
+
+permissions:
+  contents: read
+
+jobs:
+  hot-swap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - name: atto-source.llvm
+        uses: actions/checkout@v5
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: ${{ inputs.llvm_ref || '861c6d466fe829b544561d890d6bb3725bfc3ade' }}
+          path: _llvm
+          persist-credentials: false
+      - name: atto-source.cranelift
+        uses: actions/checkout@v5
+        with:
+          repository: atto-lang/atto-source.cranelift
+          ref: ${{ inputs.cranelift_ref || '47a438facb5a835ceee86b42f13f241a7410a6df' }}
+          path: _cranelift
+          persist-credentials: false
+      - name: Record the three commits
+        run: for dir in . _llvm _cranelift; do echo "$dir $(git -C "$dir" rev-parse HEAD)"; done | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build both compilers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y clang llvm-dev cmake ninja-build
+          (cd _cranelift && cargo build --locked --bin orescranelift)
+          cmake -G Ninja -S _llvm -B _llvm/build -DCMAKE_BUILD_TYPE=Release -DLLVM_DIR="$(llvm-config --cmakedir)"
+          cmake --build _llvm/build --target oreslang-llvmc --parallel 4
+      - name: Hot-swap every pairing
+        env:
+          ATTO_LLVM_ROOT: ${{ github.workspace }}/_llvm
+          ATTOLANG_LLVMC: ${{ github.workspace }}/_llvm/build/oreslang-llvmc
+          ATTO_CRANELIFT_ROOT: ${{ github.workspace }}/_cranelift
+          ATTOC_CRANELIFT: ${{ github.workspace }}/_cranelift/target/debug/orescranelift
+          CLANG: clang
+          CC: clang
+        run: timeout 600 scripts/test-native-images.sh

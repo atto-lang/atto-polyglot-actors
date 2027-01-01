@@ -112,4 +112,7 @@ an ask settles as `ATTO_E_NO_REPLY` instead of a made-up zero.
 `make test`, `make test-asan` and `make test-tsan` use hand-written images that
 also misbehave on purpose. `scripts/test-native-images.sh` needs both compilers.
 It builds the same actors with each and runs every pairing of running image and
-upgrade. CI does not run that script yet.
+upgrade. `.github/workflows/native-images.yml` runs it with pinned commits of both
+compilers. If a change here needs a newer compiler, move its pin in the same pull
+request. Both compiler repositories run the script too, against a pinned commit
+of this one.
