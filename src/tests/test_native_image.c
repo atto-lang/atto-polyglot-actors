@@ -377,7 +377,35 @@ static void test_first_reply(void) {
         EQ(atto_native_publish(w.host, a, replies), ATTO_OK);
         EQ(ask_reply(w, a, 1, &reply), ATTO_OK);
         EQ(reply, 9);
+
+        /* Back to an image that does not say: its value may be a filler 0. */
+        EQ(atto_native_publish(w.host, a, v1), ATTO_OK);
+        EQ(ask_reply(w, a, 1, &reply), ATTO_E_NO_REPLY);
+        EQ(atto_native_publish(w.host, a, replies), ATTO_OK);
+        EQ(ask_reply(w, a, 1, &reply), ATTO_OK);
+        EQ(reply, 11);
         end(w);
+    }
+
+    /* Names given at spawn stay, over a first reply and over new fields. */
+    {
+        world w = begin();
+        const atto_native_options named = {.size = sizeof named, .message_type = "Add",
+                                           .field_names = (const char *const[]){"total"}};
+        atto_native_image *adds = load("adds_field");
+        atto_actor_id a = 0;
+        char json[1024];
+        uint32_t length;
+        EQ(atto_native_spawn(w.host, silent, "a", &named, &a), ATTO_OK);
+        for (int step = 0; step < 2; ++step) {
+            EQ(atto_native_publish(w.host, a, step ? adds : replies), ATTO_OK);
+            pump(w);
+            EQ(atto_actor_abi_json(w.sys, a, json, sizeof json, &length), ATTO_OK);
+            CHECK(strstr(json, "\"total\"") != NULL);
+            CHECK(!strstr(json, "field_2cfadb18d3ecd12a") == !step); /* the new one has no known name */
+        }
+        end(w);
+        atto_native_image_release(adds);
     }
 
     /* The same state never runs a block, even if one names the same fields. */

@@ -126,7 +126,8 @@ ATTO_API atto_status atto_native_spawn(atto_native_host *host, atto_native_image
  *
  * The actor keeps the message and reply names it was spawned with. If the next
  * image, or its .attoabi, says that it does not reply, later asks settle as
- * ATTO_E_NO_REPLY.
+ * ATTO_E_NO_REPLY. So they do if neither says, unless the caller named a
+ * reply_type at spawn. Fields that stay keep their names.
  *
  * An actor without a reply name gets "Reply" from the first image that is known
  * to reply, by its traits table or .attoabi. That takes a MIGRATE turn even if

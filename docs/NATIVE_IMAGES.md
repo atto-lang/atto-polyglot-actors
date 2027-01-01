@@ -55,6 +55,8 @@ compiler wrote to `atto_native_image_describe` right after loading:
   `ATTO_E_NO_REPLY`.
 - If a later image is the first that replies, the actor starts to reply, with
   the name `Reply`. Asks already in its mailbox are answered too.
+- If a later image does not say whether it replies, asks settle as
+  `ATTO_E_NO_REPLY` unless you named a `reply_type` at spawn.
 
 The host compares the whole file with the loaded image and refuses any
 difference. Only an image from an older compiler does not record `replies`, so
