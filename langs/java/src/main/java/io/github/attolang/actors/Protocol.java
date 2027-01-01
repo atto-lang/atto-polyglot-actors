@@ -28,7 +28,7 @@ public final class Protocol implements AutoCloseable {
         ptr = MemorySegment.NULL;
         closed = true;
         receives.put(message, "i64");
-        if (reply != null) sends.put(reply, "i64");
+        sends.put(reply != null ? reply : "Reply", "i64");
     }
 
     public Protocol receives(String type, String kind) {

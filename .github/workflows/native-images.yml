@@ -33,14 +33,14 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: atto-lang/atto-source.llvm
-          ref: ${{ inputs.llvm_ref || '861c6d466fe829b544561d890d6bb3725bfc3ade' }}
+          ref: ${{ inputs.llvm_ref || '1b13c5feac8ee72092acba99ad80d195f3d49045' }}
           path: _llvm
           persist-credentials: false
       - name: atto-source.cranelift
         uses: actions/checkout@v5
         with:
           repository: atto-lang/atto-source.cranelift
-          ref: ${{ inputs.cranelift_ref || '47a438facb5a835ceee86b42f13f241a7410a6df' }}
+          ref: ${{ inputs.cranelift_ref || 'e8b24bade98744b0b59b42b8c80586097a47a8d3' }}
           path: _cranelift
           persist-credentials: false
       - name: Record the three commits

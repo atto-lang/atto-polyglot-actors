@@ -37,6 +37,16 @@ public final class NativeImagesTest {
             check(abi.contains("\"total\"") && abi.contains("\"seen\""), "real field names " + abi);
             check(control(rt, Status.CONTROL_UPGRADED), "upgraded notice");
         }
+        try (Runtime rt = new Runtime()) { // an .attoabi file says whether the actor replies
+            Path adds = IMAGES.resolve("adds_field.attoabi");
+            long a = rt.spawnNative("a", rt.loadImage(IMAGES.resolve("adds_field.image"), "Counter", null, adds), "Message", null);
+            check(rt.call(a, "Message", 1L).equals(new Runtime.Reply("Reply", 1006L)), "reply from .attoabi");
+            NativeImage silent = rt.loadImage(IMAGES.resolve("v1.image"), "Counter", null, IMAGES.resolve("silent.attoabi"));
+            long b = rt.spawnNative("b", silent, "Message", null);
+            expect(Status.NO_REPLY, () -> rt.call(b, "Message", 1L), "a silent actor does not reply");
+            expect(Status.INVALID_ARG, () -> rt.spawnNative("c", silent, "Message", "Total"), "a reply it cannot send");
+            expect(Status.ABI_MISMATCH, () -> rt.loadImage(IMAGES.resolve("v1.image"), "Counter", null, adds), "wrong .attoabi");
+        }
         try (Runtime rt = new Runtime()) {
             long compiled = counter(rt);
             List<Object> seen = new ArrayList<>();

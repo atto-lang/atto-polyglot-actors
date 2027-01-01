@@ -156,7 +156,7 @@ public sealed class Protocol : IDisposable
     {
         _disposed = true;
         ReceivesKinds[message] = "i64";
-        if (reply is not null) SendsKinds[reply] = "i64";
+        SendsKinds[reply ?? "Reply"] = "i64";
     }
 
     public Protocol Receives(string type, string kind) { AttoException.Check(Native.atto_protocol_receives(Ptr, type, kind), type); ReceivesKinds[type] = kind; return this; }
@@ -339,8 +339,9 @@ public sealed unsafe class Runtime : IDisposable
 
     /// <summary>
     /// Run a compiled actor. It takes long messages of type <paramref name="message"/> and answers with longs of
-    /// type <paramref name="reply"/>. Leave reply out if it never sends: a call then fails with NoReply instead of
-    /// returning a made-up 0.
+    /// type <paramref name="reply"/>. An image loaded with its .attoabi file knows whether it
+    /// replies; reply is then "Reply" unless named. Without that file, leave reply out if it never sends: a call
+    /// then fails with NoReply instead of returning a made-up 0.
     /// </summary>
     public ulong SpawnNative(string name, NativeImage image, string message = "Message", string? reply = null,
                              ulong maxHeap = 64 << 10, uint mailbox = 0)

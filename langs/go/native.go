@@ -29,7 +29,7 @@ type NativeImage struct {
 // ImageOptions are the optional checks and names for LoadImage.
 type ImageOptions struct {
 	SHA256   []byte // 32 bytes; any other file is refused before its code runs
-	Manifest string // path of the file the compiler wrote next to the image; gives the real field names
+	Manifest string // a file the compiler wrote next to the image; gives the real field names, and an .attoabi also says whether it replies
 }
 
 // LoadImage loads the image of actorType from path.
@@ -84,7 +84,7 @@ func (i *NativeImage) Close() {
 // Message and answers with i64s of type Reply.
 type NativeOptions struct {
 	Message string // "" means "Message"
-	Reply   string // "" if it never sends: a call then fails with NoReply instead of a made-up 0
+	Reply   string // "" means "Reply" if the image's .attoabi says that it replies, else that it never sends: a call then fails with NoReply
 	MaxHeap uint64 // 0 means 64 KiB
 	Mailbox uint32 // 0 means the core's default
 }

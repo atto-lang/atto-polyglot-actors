@@ -1,0 +1,12 @@
+{"profile":"atto-actor-image-int-v1","actor":"Counter","abi":"cdecl","flags":0,
+"state_schema_id":"13884b6cfd702866","protocol_id":"f80674d7c92f7f45","control_id":"27d2624e412cd650",
+"symbols":{"descriptor":"atto_actor_Counter_abi_v1","fields":"atto_actor_Counter_fields_v1","migrations":"atto_actor_Counter_migrations_v1","init":"oreslang_actor_Counter_init","on_message":"oreslang_actor_Counter_on_message"},
+"message_type":"int64","result_type":"int64","replies":true,
+"fields":[
+{"name":"total","name_id":"2dcede7d543a4ffd","type":"int64","mutable":true,"upgrade_value":0},
+{"name":"seen","name_id":"2cfadb18d3ecd12a","type":"int64","mutable":true,"upgrade_value":0}
+],
+"migrations":[
+{"direction":"upgrade","fields":["total"]},
+{"direction":"downgrade","fields":["total"]}
+]}

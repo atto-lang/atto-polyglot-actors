@@ -24,10 +24,13 @@ build() {
   local from="$cranelift_root/tests/fixtures/native-actor-image/$1.atto" compiler
   [ -f "$from" ] || from="$llvm/tests/fixtures/atto-actor-migration/$1.atto"
   grep -v '^//' "$from" >"$work/src/$1.atto"   # Cranelift's actor profile has no comments
-  "$llvmc" --target=host "--actor-state-manifest=$work/llvm/$1.manifest" "$work/src/$1.atto" >"$work/$1.ll"
+  "$llvmc" --target=host "--actor-state-manifest=$work/llvm/$1.manifest" "--actor-abi=$work/llvm/$1.attoabi" \
+    "$work/src/$1.atto" >"$work/$1.ll"
   "$clang" -O2 -fPIC -Wno-override-module -c -x ir "$work/$1.ll" -o "$work/llvm/$1.o"
   "$cranelift" emit-native-actor-image-v1 "$work/src/$1.atto" \
     "$work/cranelift/$1.o" "$work/cranelift/$1.manifest"
+  "$cranelift" emit-native-actor-interface-v1 "$work/src/$1.atto" \
+    "$work/cranelift/$1.attoabi" "$work/cranelift/$1.attoi"
   for compiler in llvm cranelift; do
     "$cc" -shared -fPIC -I"$root/src/include" "$work/$compiler/$1.o" "$root/src/native_image_stub.c" \
       -o "$work/$compiler/$1.image"

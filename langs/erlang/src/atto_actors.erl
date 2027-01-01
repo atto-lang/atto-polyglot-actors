@@ -154,8 +154,8 @@ upgrade(Rt = #{sys := S, actors := A, previous := Pv}, Id, Proto = #{ptr := P}, 
 
 %% One actor compiled by atto-source.llvm or atto-source.cranelift and linked with
 %% native_image_stub.c. Options: sha256 (hex or 32 bytes) refuses any other file before
-%% its code runs; manifest is the path of the file the compiler wrote next to the image
-%% and gives the real field names. A file that cannot be read raises {Reason, Path}.
+%% its code runs; manifest is the path of a file the compiler wrote next to the image.
+%% Either kind gives the real field names, and an .attoabi also says whether it replies. A file that cannot be read raises {Reason, Path}.
 %% Native code is trusted: a crash in it takes the whole BEAM down.
 load_image(Path, ActorType) -> load_image(Path, ActorType, #{}).
 load_image(Path, ActorType, Opts) ->
@@ -182,15 +182,16 @@ digest(B) when byte_size(B) =:= 64 -> << <<(binary_to_integer(H, 16))>> || <<H:2
 digest(_) -> erlang:error(badarg).
 
 %% Run a compiled actor: {Id, Rt}. It takes integer messages of type message and answers
-%% with integers of type reply. Leave reply out if it never sends: a call then raises
-%% no_reply instead of returning a made-up 0. More options: max_heap, mailbox.
+%% with integers of type reply. An image loaded with its .attoabi file knows whether it
+%% replies; reply is then Reply unless named. Without that file, leave reply out if it
+%% never sends: a call then raises no_reply instead of returning a made-up 0. More options: max_heap, mailbox.
 spawn_native(Rt, Name, Image) -> spawn_native(Rt, Name, Image, #{}).
 spawn_native(Rt = #{sys := S, actors := A}, Name, Image, Opts) ->
     Message = iolist_to_binary(maps:get(message, Opts, <<"Message">>)),
     Reply = iolist_to_binary(maps:get(reply, Opts, <<>>)),
     Id = check(atto_actors_nif:native_spawn(S, Image, Name, Message, Reply, maps:get(max_heap, Opts, 64 bsl 10),
                                             maps:get(mailbox, Opts, 0)), {spawn_native, Name}),
-    Sends = case Reply of <<>> -> #{}; _ -> #{Reply => <<"i64">>} end,
+    Sends = #{case Reply of <<>> -> <<"Reply">>; _ -> Reply end => <<"i64">>},
     {Id, Rt#{actors := A#{Id => {native, #{receives => #{Message => <<"i64">>}, sends => Sends}}}}}.
 
 %% Give a live compiled actor new code between two of its turns. State, mailbox and id

@@ -110,6 +110,17 @@ class NativeImages(Base):
             f.flush()
             self.fails(atto.ATTO_E_ABI_MISMATCH, self.rt.load_image, fixture("v1"), "Counter", manifest=f.name)
 
+    def test_attoabi_says_whether_it_replies(self):
+        def load(image, abi):
+            return self.rt.load_image(fixture(image), "Counter", manifest=fixture(abi)[:-len("image")] + "attoabi")
+        a = self.rt.spawn_native("a", load("adds_field", "adds_field"))
+        self.assertEqual(self.rt.call(a, "Message", 1), ("Reply", 1006))
+        silent = load("v1", "silent")
+        b = self.rt.spawn_native("b", silent)
+        self.fails(atto.ATTO_E_NO_REPLY, self.rt.call, b, "Message", 1)
+        self.fails(atto.ATTO_E_INVALID_ARG, self.rt.spawn_native, "c", silent, reply="Total")
+        self.fails(atto.ATTO_E_ABI_MISMATCH, load, "v1", "adds_field")
+
     def test_publish_and_upgrade_stay_apart(self):
         native = self.counter()
         p = atto.Protocol(receives={"Go": "unit"}, state_version=2)
@@ -146,15 +157,15 @@ class NativeImages(Base):
 class CompiledImages(Base):
     def load(self, name):
         path = os.path.join(os.environ["ATTO_COMPILED_IMAGES"], name)
-        return self.rt.load_image(path + ".image", "Counter", manifest=path + ".manifest")
+        return self.rt.load_image(path + ".image", "Counter", manifest=path + ".attoabi")
 
     def test_compiled_actor_from_python(self):
-        a = self.rt.spawn_native("counter", self.load("counter-v1"), message="Add", reply="Total")
-        self.assertEqual(self.rt.call(a, "Add", 5), ("Total", 5))
+        a = self.rt.spawn_native("counter", self.load("counter-v1"), message="Add")
+        self.assertEqual(self.rt.call(a, "Add", 5), ("Reply", 5))
         self.rt.publish(a, self.load("counter-v2"))
-        self.assertEqual(self.rt.call(a, "Add", 5), ("Total", 15))
+        self.assertEqual(self.rt.call(a, "Add", 5), ("Reply", 15))
         self.rt.publish(a, self.load("counter-v4-schema"))
-        self.assertEqual(self.rt.call(a, "Add", 1), ("Total", 16001))
+        self.assertEqual(self.rt.call(a, "Add", 1), ("Reply", 16001))
         fields = [f["name"] for f in json.loads(self.rt.abi_json(a))["state_schema"]["fields"]]
         self.assertEqual(fields, ["total", "seen"])
 

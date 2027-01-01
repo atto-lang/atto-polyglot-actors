@@ -41,8 +41,8 @@ public final class NativeImage implements AutoCloseable {
     /**
      * @param sha256   32 bytes, or null. Any other file is refused before its code runs.
      *                 Take it from a trusted release record.
-     * @param manifest the file the compiler wrote next to the image, or null. It gives the
-     *                 real field names.
+     * @param manifest a file the compiler wrote next to the image, or null. Either kind gives
+     *                 the real field names. An .attoabi also says whether the actor replies.
      */
     public NativeImage(Path file, String actorType, byte[] sha256, Path manifest) throws IOException {
         if (sha256 != null && sha256.length != 32) throw new IllegalArgumentException("sha256 must be 32 bytes");

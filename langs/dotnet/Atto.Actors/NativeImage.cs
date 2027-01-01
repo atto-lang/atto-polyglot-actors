@@ -12,7 +12,7 @@ public sealed unsafe class NativeImage : IDisposable
     private IntPtr _ptr;
 
     /// <param name="sha256">32 bytes. Any other file is refused before its code runs. Take it from a trusted release record.</param>
-    /// <param name="manifest">The file the compiler wrote next to the image. It gives the real field names.</param>
+    /// <param name="manifest">A file the compiler wrote next to the image. Either kind gives the real field names. An .attoabi also says whether the actor replies.</param>
     public NativeImage(string path, string actorType, byte[]? sha256 = null, string? manifest = null)
     {
         if (sha256 is { Length: not 32 }) throw new ArgumentException("sha256 must be 32 bytes", nameof(sha256));

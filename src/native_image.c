@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,7 +47,8 @@ struct atto_native_image {
     init_fn init;
     message_fn message;
     char *type;
-    char *names[MAX_FIELDS];    /* from the manifest: all set, or all NULL */
+    char *names[MAX_FIELDS];    /* from atto_native_image_describe: all set, or all NULL */
+    int replies;                /* 1 or 0 from an .attoabi file, -1 if nobody said */
 };
 
 static uint64_t fnv1a64(const char *s) {
@@ -293,6 +295,7 @@ atto_status atto_native_image_load(const char *path, const uint8_t expected[32],
     atto_native_image *image = calloc(1, sizeof *image);
     if (!image) { dlclose(library); return ATTO_E_NO_MEMORY; }
     atomic_init(&image->refs, 1);
+    image->replies = -1;
     atto_status status = inspect(library, type, image);
     if (status == ATTO_OK && !(image->type = copy(type))) status = ATTO_E_NO_MEMORY;
     if (status != ATTO_OK) { free(image); dlclose(library); return status; }
@@ -328,9 +331,7 @@ static int hashed(const char *line, const char *key, uint64_t want) {
     return strncmp(line, key, n) == 0 && fnv1a64(line + n) == want;
 }
 
-atto_status atto_native_image_describe(atto_native_image *image, const char *text, uint32_t length) {
-    if (!image || !text || image->names[0]) return ATTO_E_INVALID_ARG;
-    const char *end = text + length;
+static atto_status read_manifest(const atto_native_image *image, const char *text, const char *end, char *names[MAX_FIELDS]) {
     char line[512], want[512];
     const descriptor *abi = &image->abi;
     if (!next_line(&text, end, line) || strcmp(line, "atto.actor.state-manifest.v1") != 0) return ATTO_E_ABI_MISMATCH;
@@ -341,22 +342,99 @@ atto_status atto_native_image_describe(atto_native_image *image, const char *tex
     if (!next_line(&text, end, line) || !hashed(line, "protocol ", abi->protocol)
         || !next_line(&text, end, line) || !hashed(line, "control ", abi->control)) return ATTO_E_ABI_MISMATCH;
 
-    char *names[MAX_FIELDS] = {0};
-    atto_status st = ATTO_OK;
-    for (uint64_t i = 0; st == ATTO_OK && i < abi->field_count; ++i) {
+    for (uint64_t i = 0; i < abi->field_count; ++i) {
         const field *f = &image->fields[i];
         char name[512], start[40] = "computed";
         if (f->has_constant) snprintf(start, sizeof start, "const %" PRId64, f->constant);
-        if (!next_line(&text, end, line) || sscanf(line, "field %511s", name) != 1 || fnv1a64(name) != f->name) {
-            st = ATTO_E_ABI_MISMATCH;
-            break;
-        }
+        if (!next_line(&text, end, line) || sscanf(line, "field %511s", name) != 1 || fnv1a64(name) != f->name)
+            return ATTO_E_ABI_MISMATCH;
         int n = snprintf(want, sizeof want, "field %s int %s %s", name, f->writable ? "mut" : "let", start);
-        if (n < 0 || (size_t)n >= sizeof want || strcmp(line, want) != 0) st = ATTO_E_ABI_MISMATCH;
-        else if (!(names[i] = copy(name))) st = ATTO_E_NO_MEMORY;
+        if (n < 0 || (size_t)n >= sizeof want || strcmp(line, want) != 0) return ATTO_E_ABI_MISMATCH;
+        if (!(names[i] = copy(name))) return ATTO_E_NO_MEMORY;
     }
-    if (st == ATTO_OK) memcpy(image->names, names, sizeof names);
-    else for (uint64_t i = 0; i < abi->field_count; ++i) free(names[i]);
+    return ATTO_OK;
+}
+
+/* ---------------------------------------------------------------- .attoabi */
+
+/* The compilers write one exact text for an image, so there is nothing to
+ * parse: rebuild it from the image and compare. Only the names behind the
+ * hashes and "replies" are taken from the file. */
+typedef struct { const char *at, *end; } reader;
+
+static int eat(reader *r, const char *format, ...) {
+    char want[640];
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(want, sizeof want, format, args);
+    va_end(args);
+    if (n < 0 || (size_t)n >= sizeof want || (size_t)(r->end - r->at) < (size_t)n || memcmp(r->at, want, (size_t)n) != 0)
+        return 0;
+    r->at += n;
+    return 1;
+}
+
+/* A quoted identifier with this hash. *out, if wanted, is NULL without memory. */
+static int eat_name(reader *r, uint64_t hash, char **out) {
+    char name[512];
+    size_t n = 0;
+    if (!eat(r, "\"")) return 0;
+    while (r->at < r->end && *r->at != '"' && n < sizeof name - 1) name[n++] = *r->at++;
+    name[n] = 0;
+    if (!eat(r, "\"") || strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") != n
+        || fnv1a64(name) != hash) return 0;
+    if (out) *out = copy(name);
+    return 1;
+}
+
+static atto_status read_attoabi(const atto_native_image *image, const char *text, const char *end,
+                                char *names[MAX_FIELDS], int *replies) {
+    reader r = {text, end};
+    const descriptor *abi = &image->abi;
+    const char *type = image->type;
+    const uint64_t count = image->blocks ? image->blocks->count : 0;
+    if (!eat(&r, "{\"profile\":\"atto-actor-image-int-v1\",\"actor\":\"%s\",\"abi\":\"cdecl\",\"flags\":0,\n", type)
+        || !eat(&r, "\"state_schema_id\":\"%016" PRIx64 "\",\"protocol_id\":\"%016" PRIx64 "\",\"control_id\":\"%016" PRIx64
+                "\",\n", abi->state_schema, abi->protocol, abi->control)
+        || !eat(&r, "\"symbols\":{\"descriptor\":\"atto_actor_%s_abi_v1\",\"fields\":\"atto_actor_%s_fields_v1\",", type, type)
+        || !(count ? eat(&r, "\"migrations\":\"atto_actor_%s_migrations_v1\",", type) : eat(&r, "\"migrations\":null,"))
+        || !eat(&r, "\"init\":\"oreslang_actor_%s_init\",\"on_message\":\"oreslang_actor_%s_on_message\"},\n", type, type)
+        || !eat(&r, "\"message_type\":\"int64\",\"result_type\":\"int64\",\"replies\":")) return ATTO_E_ABI_MISMATCH;
+    *replies = eat(&r, "true");
+    if ((!*replies && !eat(&r, "false")) || !eat(&r, ",\n\"fields\":[")) return ATTO_E_ABI_MISMATCH;
+    for (uint64_t i = 0; i < abi->field_count; ++i) {
+        const field *f = &image->fields[i];
+        char value[24] = "null";
+        if (f->has_constant) snprintf(value, sizeof value, "%" PRId64, f->constant);
+        if (!eat(&r, "%s\n{\"name\":", i ? "," : "") || !eat_name(&r, f->name, &names[i])
+            || !eat(&r, ",\"name_id\":\"%016" PRIx64 "\",\"type\":\"int64\",\"mutable\":%s,\"upgrade_value\":%s}",
+                    f->name, f->writable ? "true" : "false", value)) return ATTO_E_ABI_MISMATCH;
+        if (!names[i]) return ATTO_E_NO_MEMORY;
+    }
+    if (!eat(&r, "\n],\n\"migrations\":[")) return ATTO_E_ABI_MISMATCH;
+    for (uint64_t b = 0; b < count; ++b) {
+        const block *e = &image->blocks->entries[b];
+        if (!eat(&r, "%s\n{\"direction\":\"%s\",\"fields\":[", b ? "," : "", e->reverse ? "downgrade" : "upgrade"))
+            return ATTO_E_ABI_MISMATCH;
+        for (uint64_t i = 0; i < e->field_count; ++i)
+            if ((i && !eat(&r, ",")) || !eat_name(&r, e->fields[2 * i], NULL)) return ATTO_E_ABI_MISMATCH;
+        if (!eat(&r, "]}")) return ATTO_E_ABI_MISMATCH;
+    }
+    return eat(&r, "%s]}\n", count ? "\n" : "") && r.at == r.end ? ATTO_OK : ATTO_E_ABI_MISMATCH;
+}
+
+atto_status atto_native_image_describe(atto_native_image *image, const char *text, uint32_t length) {
+    if (!image || !text || image->names[0]) return ATTO_E_INVALID_ARG;
+    char *names[MAX_FIELDS] = {0};
+    int replies = -1;
+    atto_status st = length && *text == '{' ? read_attoabi(image, text, text + length, names, &replies)
+                                            : read_manifest(image, text, text + length, names);
+    if (st == ATTO_OK) {
+        memcpy(image->names, names, sizeof names);
+        image->replies = replies;
+    } else {
+        for (uint64_t i = 0; i < image->abi.field_count; ++i) free(names[i]);
+    }
     return st;
 }
 
@@ -517,15 +595,17 @@ atto_status atto_native_spawn(atto_native_host *h, atto_native_image *image, con
     if (!h || !image || !out || (given && given->size < sizeof *given)) return ATTO_E_INVALID_ARG;
     const atto_native_options o = given ? *given : (atto_native_options){0};
     const char *message = o.message_type ? o.message_type : "Message";
+    const char *reply = !o.reply_type && image->replies == 1 ? "Reply" : o.reply_type;
+    if (reply && image->replies == 0) return ATTO_E_INVALID_ARG;
     actor *a = calloc(1, sizeof *a);
     if (!a) return ATTO_E_NO_MEMORY;
     a->image = retain(image);
     a->version = 1;
     a->message_type = copy(message);
-    a->reply_type = o.reply_type ? copy(o.reply_type) : NULL;
+    a->reply_type = reply ? copy(reply) : NULL;
     atto_protocol *p = NULL;
-    atto_status st = !a->message_type || (o.reply_type && !a->reply_type) ? ATTO_E_NO_MEMORY
-        : build_protocol(image, a->version, message, o.reply_type, o.field_names, &p);
+    atto_status st = !a->message_type || (reply && !a->reply_type) ? ATTO_E_NO_MEMORY
+        : build_protocol(image, a->version, message, reply, o.field_names, &p);
     if (st == ATTO_OK) {
         /* Another thread may be handed the START turn at once: publish first. */
         pthread_mutex_lock(&h->mu);
@@ -605,7 +685,8 @@ atto_status atto_native_run_turn(atto_native_host *h, atto_turn_id turn) {
         int64_t sent = 0;
         ok = t.starting || atto_turn_message(h->sys, turn, NULL, 0, NULL, bytes, sizeof bytes, NULL) == ATTO_OK;
         ok = ok && run_image(&t, t.starting ? 0 : atto_decode_i64(bytes), &sent);
-        if (ok && !t.starting && a->reply_type) { /* reply_type never changes after spawn */
+        /* reply_type never changes after spawn. New code may not reply any more. */
+        if (ok && !t.starting && a->reply_type && image->replies != 0) {
             atto_encode_i64(sent, bytes);
             st = atto_turn_reply(h->sys, turn, a->reply_type, bytes, sizeof bytes);
             /* An actor that sent plain mail need not accept replies. */

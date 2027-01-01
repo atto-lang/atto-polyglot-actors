@@ -99,3 +99,19 @@ fn refused_images() {
     let manifest = std::fs::read_to_string(file("adds_field.manifest")).unwrap();
     assert_eq!(image("v1").describe(&manifest).map(drop).unwrap_err().status, status::ABI_MISMATCH);
 }
+
+#[test]
+fn an_attoabi_says_whether_the_actor_replies() {
+    let mut rt = runtime();
+    let described = |name: &str, abi: &str| image(name).describe(&std::fs::read_to_string(file(abi)).unwrap());
+    let o = NativeOptions::default();
+    let a = rt.spawn_native("a", &described("adds_field", "adds_field.attoabi").unwrap(), &o).unwrap();
+    let r = rt.call(a, "Message", Value::I64(1)).unwrap();
+    assert_eq!((r.ty.as_str(), r.value.as_i64()), ("Reply", Some(1006)));
+    let silent = described("v1", "silent.attoabi").unwrap();
+    let b = rt.spawn_native("b", &silent, &o).unwrap();
+    assert_eq!(rt.call(b, "Message", Value::I64(1)).unwrap_err().status, status::NO_REPLY);
+    let named = NativeOptions { reply: Some("Total"), ..o };
+    assert_eq!(rt.spawn_native("c", &silent, &named).unwrap_err().status, status::INVALID_ARG);
+    assert_eq!(described("v1", "adds_field.attoabi").map(drop).unwrap_err().status, status::ABI_MISMATCH);
+}

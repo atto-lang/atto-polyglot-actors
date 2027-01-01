@@ -402,8 +402,8 @@ final class Ask
 /**
  * One actor compiled by atto-source.llvm or atto-source.cranelift and linked with
  * native_image_stub.c. $sha256 (hex or 32 bytes) refuses any other file before its code
- * runs. $manifest is the file the compiler wrote next to the image; it gives the real
- * field names. Native code is trusted: a crash in it ends this process.
+ * runs. $manifest is a file the compiler wrote next to the image: either kind gives the real
+ * field names, and an .attoabi also says whether it replies. Native code is trusted: a crash in it ends this process.
  */
 final class NativeImage
 {
@@ -497,8 +497,9 @@ final class Runtime
 
     /**
      * Run a compiled actor. It takes int messages of type $message and answers with ints
-     * of type $reply. Leave $reply out if it never sends: a call then fails with NO_REPLY
-     * instead of returning a made-up 0.
+     * of type $reply. An image loaded with its .attoabi file knows whether it replies; $reply
+     * is then 'Reply' unless named. Without that file, leave $reply out if it never sends:
+     * a call then fails with NO_REPLY instead of returning a made-up 0.
      */
     public function spawnNative(string $name, NativeImage $image, string $message = 'Message', ?string $reply = null, int $maxHeap = 65536, int $mailbox = 0): int
     {
@@ -524,7 +525,7 @@ final class Runtime
         $c = Native::cell('uint64_t');
         $options = $f->cast('atto_native_options*', \FFI::addr($o));
         Native::check($f->atto_native_spawn($this->native, $image->ptr, $name, $options, \FFI::addr($c)), "spawnNative $name");
-        $this->actors[$c->cdata] = [null, new NativeKinds([$message => 'i64'], $reply === null ? [] : [$reply => 'i64'])];
+        $this->actors[$c->cdata] = [null, new NativeKinds([$message => 'i64'], [$reply ?? 'Reply' => 'i64'])];
         return $c->cdata;
     }
 

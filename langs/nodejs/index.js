@@ -172,8 +172,8 @@ class Turn {
 
 // One actor compiled by atto-source.llvm or atto-source.cranelift and linked with
 // native_image_stub.c. sha256 (hex or 32 bytes) refuses any other file before its
-// code runs. manifest is the file the compiler wrote next to the image; it gives
-// the real field names. Native code is trusted: a crash in it ends this process.
+// code runs. manifest is a file the compiler wrote next to the image: either kind
+// gives the real field names, and an .attoabi also says whether it replies. Native code is trusted: a crash in it ends this process.
 class NativeImage {
   constructor(file, actorType, { sha256, manifest } = {}) {
     if (!native.nativeImageLoad) throw new Error('this build cannot run native images');
@@ -208,12 +208,13 @@ class Runtime {
   }
   loadImage(file, actorType, options) { return new NativeImage(file, actorType, options); }
   // Run a compiled actor. It takes int messages of type `message` and answers with
-  // ints of type `reply`. Leave reply out if it never sends: a call then throws
-  // ATTO_E_NO_REPLY instead of returning a made-up 0.
+  // ints of type `reply`. An image loaded with its .attoabi file knows whether it
+  // replies; reply is then 'Reply' unless named. Without that file, leave reply out if it
+  // never sends: a call then throws ATTO_E_NO_REPLY instead of returning a made-up 0.
   spawnNative(name, image, { message = 'Message', reply = null, maxHeap = 64 << 10, mailbox = 0 } = {}) {
     const [st, id] = native.nativeSpawn(this._s, image._p, name, message, reply, BigInt(maxHeap), mailbox);
     check(st, `spawnNative ${name}`);
-    this._protocols.set(id, { receivesKinds: { [message]: 'i64' }, sendsKinds: reply ? { [reply]: 'i64' } : {} });
+    this._protocols.set(id, { receivesKinds: { [message]: 'i64' }, sendsKinds: { [reply || 'Reply']: 'i64' } });
     this._native.add(id);
     return id;
   }
