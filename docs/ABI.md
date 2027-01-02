@@ -43,7 +43,7 @@ See also the sibling repositories in the foreign-actor architecture:
 | 2 Turn scope | Heap and send calls need the live turn id; after `atto_turn_end` they fail with `ATTO_E_NOT_IN_TURN`. Background work resumes the actor only through `atto_wake` (`test_wake_tickets`, and a thread/goroutine/process wake in each binding). |
 | 3 Confinement, fail closed | Not provided. This host trusts its process. |
 | 4 No authority | Guests name no library, symbol or runtime; the supervisor (host program) creates the system and spawns actors. |
-| 5 Upgrade semantics | Mail that only the old protocol can read, or a request whose declared answers changed, runs on it first, also if its sender's turn had not ended. Then a MIGRATE turn switches; a failure restores the heap byte-for-byte and keeps the mail. Meanwhile a send that only one protocol can read is refused: `ATTO_E_PROTOCOL` if the next one cannot, `ATTO_E_MAILBOX_FULL` if only the next one can (`test_hot_upgrade`, `test_upgrade_finishes_old_mail`, `test_upgrade_waits_for_staged_mail`, §6.5). **Gaps:** there is no deadline for the wait, and it does not include wake tickets: background work that the old code started can only report back with mail the next protocol reads. Chapter 27 rule 19 also counts a request as old mail if only its answer type changed. That works here for a request that declares its answers with `atto_protocol_answers` (`test_changed_answers_are_old_mail`). Without a declaration the next protocol may answer it, with its own type. Native images do not declare answers. |
+| 5 Upgrade semantics | Mail that only the old protocol can read, or a request whose declared answers changed, runs on it first, also if its sender's turn had not ended. Then a MIGRATE turn switches; a failure restores the heap byte-for-byte and keeps the mail. Meanwhile a send that only one protocol can read is refused: `ATTO_E_PROTOCOL` if the next one cannot, `ATTO_E_MAILBOX_FULL` if only the next one can (`test_hot_upgrade`, `test_upgrade_finishes_old_mail`, `test_upgrade_waits_for_staged_mail`, §6.5). `atto_actor_upgrade_limit` limits the wait ([below](#time-limit-of-an-upgrade), `test_upgrade_limit`). **Gap:** the wait does not include wake tickets: background work that the old code started can only report back with mail the next protocol reads. Chapter 27 rule 19 also counts a request as old mail if only its answer type changed. That works here for a request that declares its answers with `atto_protocol_answers` (`test_changed_answers_are_old_mail`). Without a declaration the next protocol may answer it, with its own type. Native images do not declare answers. |
 
 ## Structured values, request/reply, lifecycle
 
@@ -85,6 +85,37 @@ Several threads may call `atto_next_turn` at once. The core never gives one
 actor two concurrent turns (`test_concurrent_pumps`: 4 pumps, 8 actors,
 4000 increments, no lost updates). A `Runtime` of the C++ and .NET bindings is
 not synchronized: run its turns and call `upgrade` from one thread at a time.
+
+## Time limit of an upgrade
+
+Chapter 27 rule 12 gives the wait for old mail and running turns one deadline, and a
+policy for when it expires. `atto_actor_upgrade_limit(sys, actor, wait_ms)` sets that
+deadline for an upgrade that already waits. The only policy here is **roll back**:
+
+- The current protocol stays, and no mail is lost: queued mail runs in order, and mail
+  that a running turn has sent still arrives when that turn commits.
+- Sends are checked as before the upgrade.
+- `atto_next_control` reports `ATTO_CONTROL_ROLLED_BACK` with `ATTO_E_TIMEOUT`, once.
+- The host may call `atto_actor_upgrade` again. That upgrade has no limit until it gets one.
+
+What counts is the start of the MIGRATE turn. If no thread has taken it in time, the
+upgrade is rolled back, even if all old mail is done. Once the MIGRATE turn runs, the
+limit is over: the host ends that turn itself.
+
+The core has no timer thread and makes no upcalls. It compares the clock in every call
+whose result depends on a waiting upgrade: `atto_next_turn`, `atto_next_control`, the
+upgrade calls, and every send, ask, reply and wake. So no caller sees an upgrade that is
+late, but a host that only waits for a notice has to poll `atto_next_control`.
+
+The policy **cancel** is not offered. It would cancel the turns that hold the upgrade
+back, and the core cannot: a turn is a handler that runs in the host's language, and it
+ends when the host calls `atto_turn_end`. Giving up only the old mail in the queue would be
+possible, but a handler that never returns would still block the switch. A host that
+wants to cancel has to make its handler return, for example with a flag that it checks.
+
+Evidence: `test_upgrade_limit`, `test_upgrade_limit_is_seen_everywhere`,
+`test_upgrade_limits_of_several_actors`, `test_publish` for native images, and random
+limits in `test_upgrade_random.c` and `test_upgrade_threads.c`. Each binding tests it too.
 
 ## Buffer protocol
 

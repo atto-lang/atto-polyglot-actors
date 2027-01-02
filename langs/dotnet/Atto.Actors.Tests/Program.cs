@@ -125,6 +125,27 @@ using (var rt = new Runtime())
 
 using (var rt = new Runtime())
 {
+    var a = rt.Spawn("a", CounterProto(), Counter);
+    var v2 = new Protocol().Receives("Get", "unit").Sends("Value", "f64").State(2);
+    var ran = new List<string>();
+    rt.Send(a, "Inc", 5L);
+    rt.Upgrade(a, v2, _ => ran.Add("given up"));
+    rt.UpgradeLimit(a, 60000);
+    Expect(Status.Protocol, () => rt.Send(a, "Inc", 1L), "the upgrade still waits");
+    rt.UpgradeLimit(a, 0);
+    Check(rt.Controls().Select(c => (c.Actor, c.Kind, c.Detail)).SequenceEqual([(a, Status.ControlRolledBack, Status.Timeout)]), "given up");
+    Expect(Status.State, () => rt.UpgradeLimit(a, 0), "no upgrade waits");
+    rt.Send(a, "Inc", 2L);
+    rt.Send(a, "Get");
+    rt.Run();
+    Check(I64(rt.Recv()) == 7, "no mail was lost");
+    rt.Upgrade(a, v2, _ => ran.Add("next"));
+    rt.Run();
+    Check(ran.SequenceEqual(["next"]), "only the next upgrade ran");
+}
+
+using (var rt = new Runtime())
+{
     Protocol Proto(string kind, uint version) =>
         new Protocol().Receives("Get", "unit").Sends("Value", kind).Answers("Get", "Value").State(version);
     var a = rt.Spawn("a", Proto("i64", 1), t => t.Reply("Value", 5L));

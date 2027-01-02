@@ -139,6 +139,28 @@ fn old_mail_finishes_on_the_old_handler() {
 }
 
 #[test]
+fn upgrade_that_waits_too_long() {
+    let mut rt = Runtime::new("native", 64 << 20).unwrap();
+    let a = rt.spawn("a", counter_proto(), 65536, counter).unwrap();
+    let v2 = || Protocol::new().unwrap().receives("Get", "unit").unwrap().sends("Value", "f64").unwrap().state(2).unwrap();
+    rt.send(a, "Inc", Value::I64(5)).unwrap();
+    rt.upgrade(a, v2(), |_| panic!("this upgrade was given up")).unwrap();
+    rt.upgrade_limit(a, 60_000).unwrap();
+    assert_eq!(rt.send(a, "Inc", Value::I64(1)).unwrap_err().status, status::PROTOCOL); // it still waits
+    rt.upgrade_limit(a, 0).unwrap();
+    let c: Vec<_> = rt.controls().iter().map(|c| (c.actor, c.kind, c.detail)).collect();
+    assert_eq!(c, vec![(a, control::ROLLED_BACK, status::TIMEOUT)]);
+    assert_eq!(rt.upgrade_limit(a, 0).unwrap_err().status, status::STATE);
+    rt.send(a, "Inc", Value::I64(2)).unwrap();
+    rt.send(a, "Get", Value::Unit).unwrap();
+    rt.run().unwrap();
+    assert_eq!(i64_of(&rt.recv().unwrap().unwrap()), 7); // no mail was lost
+    rt.upgrade(a, v2(), |_| Ok(())).unwrap();
+    rt.run().unwrap();
+    assert_eq!(rt.controls().iter().map(|c| c.kind).collect::<Vec<_>>(), vec![control::UPGRADED]);
+}
+
+#[test]
 fn old_handler_answers_what_it_was_asked() {
     let proto = |kind, version| Protocol::new().unwrap().receives("Get", "unit").unwrap().sends("Value", kind).unwrap()
         .answers("Get", "Value").unwrap().state(version).unwrap();

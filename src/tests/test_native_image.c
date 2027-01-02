@@ -543,6 +543,22 @@ static void test_publish(void) {
     EQ(atto_native_publish(w.host, d, converts), ATTO_OK);     /* and may be tried again */
     EQ(total(w, d, 0), 1400);
 
+    atto_actor_id e = spawn(w, v1);                            /* an upgrade that is given up leaves no trace */
+    EQ(total(w, e, 3), 3);
+    controls(w, 0);
+    for (int i = 0; i < 2; ++i) {
+        EQ(atto_native_publish(w.host, e, adds), ATTO_OK);
+        EQ(atto_native_publish(w.host, e, v1), ATTO_E_STATE);
+        EQ(atto_actor_upgrade_limit(w.sys, e, 0), ATTO_OK);
+        EQ(total(w, e, 1), 4 + i);                             /* still the old code and state */
+        EQ(controls(w, ATTO_CONTROL_ROLLED_BACK), 1);
+    }
+    EQ(atto_native_publish(w.host, e, doubles), ATTO_OK);      /* a code swap is possible again */
+    EQ(total(w, e, 1), 7);
+    EQ(atto_native_publish(w.host, e, adds), ATTO_OK);
+    EQ(total(w, e, 1), 8 * 1000 + 6);
+    EQ(controls(w, ATTO_CONTROL_UPGRADED), 1);
+
     EQ(atto_actor_stop(w.sys, d), ATTO_OK);
     EQ(atto_native_publish(w.host, d, v1), ATTO_E_STALE);
     end(w);

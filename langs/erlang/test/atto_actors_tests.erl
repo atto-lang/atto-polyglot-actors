@@ -119,6 +119,25 @@ old_mail_finishes_on_the_old_handler_test() ->
     ?assertEqual([upgraded], [K || {_, K, _} <- atto_actors:controls(Rt3)]),
     atto_actors:close(Rt3).
 
+upgrade_that_waits_too_long_test() ->
+    {A, Rt1} = atto_actors:spawn(atto_actors:new(), <<"a">>, counter_proto(), fun counter/1),
+    V2 = atto_actors:protocol(#{receives => #{'Get' => unit}, sends => #{'Value' => f64}, state => 2}),
+    atto_actors:send(Rt1, A, <<"Inc">>, 5),
+    Rt2 = atto_actors:upgrade(Rt1, A, V2, fun(_) -> error(given_up) end),
+    ok = atto_actors:upgrade_limit(Rt2, A, 60000),
+    ?assertError({atto, protocol, _}, atto_actors:send(Rt2, A, <<"Inc">>, 1)), % it still waits
+    ok = atto_actors:upgrade_limit(Rt2, A, 0),
+    ?assertEqual([{A, rolled_back, timeout}], atto_actors:controls(Rt2)),
+    ?assertError({atto, state, _}, atto_actors:upgrade_limit(Rt2, A, 0)),
+    atto_actors:send(Rt2, A, <<"Inc">>, 2),
+    atto_actors:send(Rt2, A, <<"Get">>, undefined),
+    {3, Rt3} = atto_actors:run(Rt2),
+    ?assertEqual(7, i64(atto_actors:recv(Rt3))),       % no mail was lost
+    Rt4 = atto_actors:upgrade(Rt3, A, V2, fun(_) -> ok end),
+    {1, Rt5} = atto_actors:run(Rt4),
+    ?assertEqual([{A, upgraded, 2}], atto_actors:controls(Rt5)),
+    atto_actors:close(Rt5).
+
 old_handler_answers_what_it_was_asked_test() ->
     Proto = fun(Kind, Version) ->
         atto_actors:protocol(#{receives => #{'Get' => unit}, sends => #{'Value' => Kind},

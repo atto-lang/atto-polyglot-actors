@@ -62,6 +62,28 @@ int main() {
     CHECK(rt.control(c) && c.kind == ATTO_CONTROL_UPGRADED);
     CHECK(!rt.control(c));
 
+    // An upgrade that waits too long is rolled back, and another one may follow.
+    auto w = rt.spawn("w", p, counter);
+    rt.send(w, "Inc", atto::i64(5));
+    bool given_up_ran = false;
+    rt.upgrade(w, v2, [&](atto::Turn &) { given_up_ran = true; });
+    rt.upgrade_limit(w, 60000);
+    threw = false;
+    try { rt.send(w, "Inc", atto::i64(1)); } catch (const atto::Error &e) { threw = e.status == ATTO_E_PROTOCOL; }
+    CHECK(threw);   // it still waits
+    rt.upgrade_limit(w, 0);
+    CHECK(rt.control(c) && c.actor == w && c.kind == ATTO_CONTROL_ROLLED_BACK && c.detail == ATTO_E_TIMEOUT);
+    threw = false;
+    try { rt.upgrade_limit(w, 0); } catch (const atto::Error &e) { threw = e.status == ATTO_E_STATE; }
+    CHECK(threw);
+    rt.send(w, "Inc", atto::i64(2));
+    rt.send(w, "Get");
+    rt.run();
+    CHECK(rt.recv(m) && atto::as_i64(m.payload) == 7);
+    rt.upgrade(w, v2, [](atto::Turn &) {});
+    rt.run();
+    CHECK(!given_up_ran && rt.control(c) && c.kind == ATTO_CONTROL_UPGRADED);
+
     // The old handler also answers a request whose answer changed.
     atto::Protocol q1, q2;
     q1.receives("Get", "unit").sends("Value", "i64").answers("Get", "Value");

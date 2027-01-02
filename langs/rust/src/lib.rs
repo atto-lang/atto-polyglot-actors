@@ -42,6 +42,7 @@ pub mod status {
     pub const GUEST_FAULT: i32 = -15;
     pub const NO_MEMORY: i32 = -16;
     pub const NO_REPLY: i32 = -17;
+    pub const TIMEOUT: i32 = -18;
 }
 
 pub mod actor_state {
@@ -514,6 +515,13 @@ impl Runtime {
         let slot = self.actors.get_mut(&actor).ok_or(Error { status: status::NO_SUCH_ACTOR, what: "upgrade".into() })?;
         slot.pending = Some((Box::new(handler), protocol));
         Ok(())
+    }
+
+    /// Rolls a waiting upgrade back if its MIGRATE turn has not started in `wait_ms` from now, or at
+    /// once for 0. The old handler keeps all mail, and [`Runtime::controls`] reports `ROLLED_BACK`
+    /// with `TIMEOUT`. Fails with `STATE` if no upgrade waits.
+    pub fn upgrade_limit(&self, actor: ActorId, wait_ms: i64) -> Result<()> {
+        check(unsafe { sys::atto_actor_upgrade_limit(self.raw(), actor, wait_ms) }, "upgrade_limit")
     }
 
     pub fn send(&self, to: ActorId, ty: &str, v: Value) -> Result<()> {

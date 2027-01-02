@@ -4,11 +4,12 @@
  * Checked: messages run in order, on a protocol that reads them and has the
  * answers declared when they were sent; MIGRATE comes
  * neither before the last old message nor later than needed; every send returns
- * the right status; ATTO_IDLE never hides waiting mail.
+ * the right status; ATTO_IDLE never hides waiting mail; an upgrade that waits
+ * longer than its limit is rolled back in time, once, and keeps all mail.
  *
  *   test_upgrade_random <first seed> <end seed>
  *
- * The Makefile also builds it with REUSE_THRESHOLD=4, so that actor slots are
+ * It brings its own clock (NOW_MS). The Makefile also builds it with REUSE_THRESHOLD=4, so that actor slots are
  * reused while mail for the old actor is still staged.
  */
 #include "atto/actor.h"
@@ -26,6 +27,8 @@ typedef struct { int type, kind; long serial; int to; } mail_t;
 typedef struct {
     atto_actor_id id;
     int alive, stopping, upgrading;
+    uint64_t deadline;   /* of the waiting upgrade; 0 = none */
+    int late;            /* its rollback has not been reported yet */
     proto_t now, next;
     mail_t queue[QUEUE]; int head, tail;
     atto_turn_id turn; int turn_kind;
@@ -37,7 +40,11 @@ static atto_system *sys;
 static unsigned seed;
 static int step;
 static unsigned long long rng;
-static long ran, migrated, rolled_back, dropped;
+static long ran, migrated, rolled_back, dropped, given_up;
+
+static uint64_t clock_ms;
+uint64_t test_now_ms(void);
+uint64_t test_now_ms(void) { return clock_ms; }
 
 #define FAIL(...) do { \
     printf("seed %u step %d: ", seed, step); printf(__VA_ARGS__); printf("\n"); exit(1); \
@@ -164,6 +171,45 @@ static void upgrade(int i) {
     atto_protocol_destroy(p);
     if (st) FAIL("upgrade returned %s", atto_status_name(st));
     a->upgrading = 1;
+    a->deadline = 0;
+}
+
+static void give_up(model_t *a) { a->upgrading = 0; a->deadline = 0; a->late = 1; given_up++; }
+static int migrating(const model_t *a) { return a->turn && a->turn_kind == ATTO_TURN_MIGRATE; }
+
+static void limit(int i) {
+    model_t *a = &actors[i];
+    int wait = pick(4) ? 1 + pick(60) : -pick(2);
+    atto_status got = atto_actor_upgrade_limit(sys, a->id, wait);
+    atto_status want = a->upgrading && !migrating(a) ? ATTO_OK : ATTO_E_STATE;
+    if (got != want) FAIL("upgrade_limit returned %s, not %s", atto_status_name(got), atto_status_name(want));
+    if (got) return;
+    if (wait <= 0) give_up(a); else a->deadline = clock_ms + (uint64_t)wait;
+}
+
+static void pass_time(void) {
+    clock_ms += (uint64_t)(pick(4) ? pick(3) : pick(40));
+    for (int i = 0; i < ACTORS; i++)
+        if (actors[i].alive && actors[i].deadline && actors[i].deadline <= clock_ms) give_up(&actors[i]);
+}
+
+static void read_notices(void) {
+    atto_actor_id who; int32_t kind, detail;
+    while (atto_next_control(sys, &who, &kind, &detail) == ATTO_OK) {
+        if (kind != ATTO_CONTROL_ROLLED_BACK) continue;
+        for (int i = 0; i < ACTORS; i++) if (actors[i].alive && actors[i].id == who) {
+            if (detail == ATTO_E_TIMEOUT) {
+                if (!actors[i].late) FAIL("the upgrade was given up too early or twice");
+                actors[i].late = 0;
+            } else if (detail == ATTO_E_BUDGET) {
+                if (old_queued(i) || old_staged(i)) FAIL("the upgrade was dropped before the old mail was done");
+                actors[i].upgrading = 0;
+                actors[i].deadline = 0;
+                dropped++;
+            }
+        }
+    }
+    for (int i = 0; i < ACTORS; i++) if (actors[i].alive && actors[i].late) FAIL("the upgrade still waits after its limit");
 }
 
 static void stop(int i) {
@@ -174,16 +220,9 @@ static void stop(int i) {
 }
 
 static void next_turn(void) {
-    atto_turn_id t; atto_actor_id who; int32_t kind, detail;
+    atto_turn_id t; atto_actor_id who; int32_t kind;
     atto_status st = atto_next_turn(sys, &t);
-    while (atto_next_control(sys, &who, &kind, &detail) == ATTO_OK) {
-        if (kind != ATTO_CONTROL_ROLLED_BACK || detail != ATTO_E_BUDGET) continue;
-        for (int i = 0; i < ACTORS; i++) if (actors[i].alive && actors[i].id == who) {
-            if (old_queued(i) || old_staged(i)) FAIL("the upgrade was dropped before the old mail was done");
-            actors[i].upgrading = 0;
-            dropped++;
-        }
-    }
+    read_notices();
     if (st == ATTO_IDLE) {
         for (int i = 0; i < ACTORS; i++) {
             const model_t *a = &actors[i];
@@ -206,6 +245,7 @@ static void next_turn(void) {
     if (kind == ATTO_TURN_MIGRATE) {
         if (!a->upgrading) FAIL("MIGRATE without an upgrade");
         if (old) FAIL("MIGRATE before the old mail was done");
+        a->deadline = 0;
         migrated++;
         return;
     }
@@ -246,22 +286,30 @@ int main(int argc, char **argv) {
     for (seed = first; seed < end; seed++) {
         rng = seed * 7919ull + 1;
         memset(actors, 0, sizeof actors);
+        clock_ms = 1;
         if (atto_system_create(ATTO_ABI_MAJOR, "random", 1ull << 30, &sys)) return 1;
         for (step = 0; step < STEPS; step++) {
             int i = pick(ACTORS);
             if (!actors[i].alive) { spawn(i); continue; }
-            switch (pick(12)) {
+            pass_time();
+            int what = pick(13);
+            /* An actor that ends takes its notice along. Else let the step itself find out. */
+            if (what == 5 || what > 10 || pick(2)) read_notices();
+            switch (what) {
             case 0: case 1: case 2: case 3: host_send(i, step + 1); break;
             case 4: upgrade(i); break;
             case 5: stop(i); break;
             case 6: actor_send(i, step + 1); break;
             case 7: { atto_ticket_id k; if (actors[i].turn && actors[i].turn_kind == ATTO_TURN_MESSAGE) atto_turn_ticket(sys, actors[i].turn, &k); break; }
             case 8: case 9: next_turn(); break;
+            case 10: limit(i); break;
             default: end_turn(i);
             }
+            read_notices();
         }
         atto_system_destroy(sys);
     }
-    printf("random upgrades: ok (%ld messages, %ld migrations, %ld failed, %ld dropped)\n", ran, migrated, rolled_back, dropped);
-    return !(ran && migrated && rolled_back && dropped);   /* a run that reached nothing proves nothing */
+    printf("random upgrades: ok (%ld messages, %ld migrations, %ld failed, %ld dropped, %ld given up)\n",
+           ran, migrated, rolled_back, dropped, given_up);
+    return !(ran && migrated && rolled_back && dropped && given_up);   /* a run that reached nothing proves nothing */
 }

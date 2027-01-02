@@ -130,6 +130,27 @@ public final class ActorsTest {
         }
 
         try (Runtime rt = new Runtime()) {
+            long a = rt.spawn("a", counterProto(), COUNTER);
+            Protocol v2 = new Protocol().receives("Get", "unit").sends("Value", "f64").state(2);
+            List<String> ran = new java.util.ArrayList<>();
+            rt.send(a, "Inc", 5L);
+            rt.upgrade(a, v2, t -> ran.add("given up"));
+            rt.upgradeLimit(a, 60000);
+            expect(Status.PROTOCOL, () -> rt.send(a, "Inc", 1L), "the upgrade still waits");
+            rt.upgradeLimit(a, 0);
+            check(rt.controls().equals(List.of(new Runtime.Control(a, Status.CONTROL_ROLLED_BACK, Status.TIMEOUT))), "given up");
+            check(Status.name(Status.TIMEOUT).equals("ATTO_E_TIMEOUT") && Status.name(Status.IDLE).equals("ATTO_IDLE"), "status names");
+            expect(Status.STATE, () -> rt.upgradeLimit(a, 0), "no upgrade waits");
+            rt.send(a, "Inc", 2L);
+            rt.send(a, "Get", null);
+            rt.run();
+            check(Codec.i64(rt.recv().payload()) == 7, "no mail was lost");
+            rt.upgrade(a, v2, t -> ran.add("next"));
+            rt.run();
+            check(ran.equals(List.of("next")), "only the next upgrade ran");
+        }
+
+        try (Runtime rt = new Runtime()) {
             long a = rt.spawn("a", new Protocol().receives("Get", "unit").sends("Value", "i64").answers("Get", "Value"),
                 t -> t.reply("Value", 5L));
             Runtime.Ask asked = rt.ask(a, "Get", null);

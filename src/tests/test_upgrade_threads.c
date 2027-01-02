@@ -1,6 +1,6 @@
 /*
- * Four threads run turns while two others send, upgrade, stop and respawn the
- * actors. Every accepted message must run once or be reported as a dead letter,
+ * Four threads run turns while two others send, upgrade, limit or give up
+ * upgrades, stop and respawn the actors. Every accepted message must run once or be reported as a dead letter,
  * and it must never run on a protocol that cannot read it.
  *
  *   test_upgrade_threads <seconds>
@@ -22,7 +22,7 @@ static const char *const TYPES[] = {"Both", "Odd", "Even"};
 
 static atto_system *sys;
 static atomic_ullong ids[ACTORS];
-static atomic_long accepted, ran, migrations, refused, wrong;
+static atomic_long accepted, ran, migrations, refused, wrong, limited;
 static atomic_int done;
 
 /* A small generator per thread; rand_r is not in C11. */
@@ -98,6 +98,7 @@ static void *host(void *arg) {
         if (atto_send(sys, a, TYPES[pick(&rng, 3)], b, 8) == ATTO_OK) atomic_fetch_add(&accepted, 1);
         if (pick(&rng, 3) == 0)   /* the first version that is not too old is the next one */
             for (int v = 2; v < VERSIONS && atto_actor_upgrade(sys, a, versions[v]) == ATTO_E_INVALID_ARG; v++) {}
+        if (pick(&rng, 3) == 0 && atto_actor_upgrade_limit(sys, a, pick(&rng, 3)) == ATTO_OK) atomic_fetch_add(&limited, 1);
         if (pick(&rng, 500) == 0) atto_actor_stop(sys, a);
         if (arg == 0)   /* one thread replaces the actors that stopped or failed */
             for (int i = 0; i < ACTORS; i++) {
@@ -125,13 +126,14 @@ int main(int argc, char **argv) {
     unsigned rng = 7;
     atto_turn_id turn;
     while (atto_next_turn(sys, &turn) == ATTO_OK) run_turn(turn, &rng);
-    long dead = 0, dead_for_protocol = 0;
+    long dead = 0, dead_for_protocol = 0, given_up = 0;
     atto_actor_id who; int32_t kind, detail;
     while (atto_next_control(sys, &who, &kind, &detail) == ATTO_OK)
         if (kind == ATTO_CONTROL_DEAD_LETTER) { dead++; dead_for_protocol += detail == ATTO_E_PROTOCOL; }
+        else if (kind == ATTO_CONTROL_ROLLED_BACK) given_up += detail == ATTO_E_TIMEOUT;
     atto_system_destroy(sys);
-    int ok = accepted == ran + dead && !wrong && !dead_for_protocol && ran && migrations && refused;
-    printf("threaded upgrades: %s (%ld accepted, %ld ran, %ld dead, %ld for the wrong protocol, %ld migrations, %ld refused, %ld wrong)\n",
-           ok ? "ok" : "FAILED", (long)accepted, (long)ran, dead, dead_for_protocol, (long)migrations, (long)refused, (long)wrong);
+    int ok = accepted == ran + dead && !wrong && !dead_for_protocol && ran && migrations && refused && given_up && given_up <= limited;
+    printf("threaded upgrades: %s (%ld accepted, %ld ran, %ld dead, %ld for the wrong protocol, %ld migrations, %ld given up, %ld refused, %ld wrong)\n",
+           ok ? "ok" : "FAILED", (long)accepted, (long)ran, dead, dead_for_protocol, (long)migrations, given_up, (long)refused, (long)wrong);
     return !ok;
 }

@@ -137,6 +137,11 @@ static ERL_NIF_TERM n_actor_state(ErlNifEnv *env, int argc, const ERL_NIF_TERM a
 static ERL_NIF_TERM n_actor_upgrade(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc; SYS(0, s); U64(1, a); PROTO(2, p); return status(env, atto_actor_upgrade(s, a, p));
 }
+static ERL_NIF_TERM n_actor_upgrade_limit(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc; SYS(0, s); U64(1, a);
+    ErlNifSInt64 wait_ms; if (!enif_get_int64(env, argv[2], &wait_ms)) return enif_make_badarg(env);
+    return status(env, atto_actor_upgrade_limit(s, a, wait_ms));
+}
 static ERL_NIF_TERM n_actor_abi_json(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc; SYS(0, s); U64(1, a); uint32_t n = 0;
     atto_status st = atto_actor_abi_json(s, a, NULL, 0, &n);
@@ -314,7 +319,8 @@ static ErlNifFunc funcs[] = {
     {"value_validate", 1, n_value_validate, 0}, {"ask", 4, n_ask, 0}, {"ask_poll", 2, n_ask_poll, 0},
     {"ask_cancel", 2, n_ask_cancel, 0}, {"turn_reply", 4, n_turn_reply, 0},
     {"actor_stop", 2, n_actor_stop, 0}, {"actor_state", 2, n_actor_state, 0},
-    {"actor_upgrade", 3, n_actor_upgrade, 0}, {"actor_abi_json", 2, n_actor_abi_json, 0},
+    {"actor_upgrade", 3, n_actor_upgrade, 0}, {"actor_upgrade_limit", 3, n_actor_upgrade_limit, 0},
+    {"actor_abi_json", 2, n_actor_abi_json, 0},
     {"send", 4, n_send, 0}, {"next_turn", 1, n_next_turn, 0}, {"turn_open", 2, n_turn_open, 0},
     {"turn_send", 5, n_turn_send, 0}, {"turn_end", 3, n_turn_end, 0}, {"host_recv", 1, n_host_recv, 0},
     {"next_control", 1, n_next_control, 0}, {"heap_get", 4, n_heap_get, 0}, {"heap_set", 5, n_heap_set, 0},

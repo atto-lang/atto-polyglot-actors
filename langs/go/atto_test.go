@@ -219,6 +219,45 @@ func TestOldMailFinishesOnTheOldHandler(t *testing.T) {
 	}
 }
 
+func TestUpgradeThatWaitsTooLong(t *testing.T) {
+	rt := newRT(t, 64<<20)
+	a, _ := rt.Spawn("a", counterProto(), counter, 65536)
+	v2 := MustProtocol(map[string]string{"Get": "unit"}, map[string]string{"Value": "f64"}, 2, nil)
+	rt.Send(a, "Inc", EncodeI64(5))
+	givenUp := false
+	if err := rt.Upgrade(a, v2, func(t *Turn) error { givenUp = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.UpgradeLimit(a, 60000); err != nil {
+		t.Fatal(err)
+	}
+	if s := status(rt.Send(a, "Inc", EncodeI64(1))); s != ProtocolErr {
+		t.Fatalf("it still waits: %d", s)
+	}
+	if err := rt.UpgradeLimit(a, 0); err != nil {
+		t.Fatal(err)
+	}
+	if c := rt.Controls(); len(c) != 1 || c[0].Actor != a || c[0].Kind != ControlRolledBack || c[0].Detail != Timeout {
+		t.Fatalf("controls %v", c)
+	}
+	if s := status(rt.UpgradeLimit(a, 0)); s != State {
+		t.Fatalf("no upgrade waits: %d", s)
+	}
+	rt.Send(a, "Inc", EncodeI64(2))
+	rt.Send(a, "Get", nil)
+	rt.Run()
+	if m, _ := rt.Recv(); m == nil || DecodeI64(m.Payload) != 7 {
+		t.Fatalf("no mail may be lost: %v", m)
+	}
+	if err := rt.Upgrade(a, v2, func(t *Turn) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	rt.Run()
+	if c := rt.Controls(); givenUp || len(c) != 1 || c[0].Kind != ControlUpgraded {
+		t.Fatalf("the next upgrade: %v %v", givenUp, c)
+	}
+}
+
 func TestOldHandlerAnswersWhatItWasAsked(t *testing.T) {
 	rt := newRT(t, 64<<20)
 	proto := func(kind string, version uint32) *Protocol {

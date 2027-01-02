@@ -12,6 +12,9 @@
  *     guest code. Sends inside a turn are staged and published on ATTO_OK only.
  */
 #define ATTO_ACTOR_BUILD 1
+#ifndef _POSIX_C_SOURCE
+#  define _POSIX_C_SOURCE 200809L   /* clock_gettime */
+#endif
 #include "atto/actor.h"
 
 #include <stdlib.h>
@@ -26,6 +29,7 @@ typedef SRWLOCK atto_mutex;
 #  define MUTEX_DESTROY(m) ((void)0)
 #else
 #  include <pthread.h>
+#  include <time.h>
 typedef pthread_mutex_t atto_mutex;
 #  define MUTEX_INIT(m)    pthread_mutex_init((m), NULL)
 #  define MUTEX_LOCK(m)    pthread_mutex_lock(m)
@@ -43,6 +47,22 @@ typedef pthread_mutex_t atto_mutex;
 #define TURN_SEQ_MASK     ((((uint64_t)1) << 40) - 1u)
 
 /* ------------------------------------------------------------------ utils */
+
+/* Milliseconds on a clock that never goes back. */
+#ifdef NOW_MS                            /* a test brings its own clock */
+uint64_t NOW_MS(void);
+#else
+#  define NOW_MS now_ms
+static uint64_t now_ms(void) {
+#  if defined(_WIN32)
+    return GetTickCount64();
+#  else
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
+#  endif
+}
+#endif
 
 static void scrub(void *p, size_t n) {
     volatile uint8_t *v = (volatile uint8_t *)p;
@@ -157,6 +177,7 @@ const char *atto_status_name(atto_status s) {
     case ATTO_E_GUEST_FAULT: return "ATTO_E_GUEST_FAULT";
     case ATTO_E_NO_MEMORY: return "ATTO_E_NO_MEMORY";
     case ATTO_E_NO_REPLY: return "ATTO_E_NO_REPLY";
+    case ATTO_E_TIMEOUT: return "ATTO_E_TIMEOUT";
     default: return "ATTO_E_UNKNOWN";
     }
 }
@@ -525,6 +546,7 @@ typedef struct actor {
     int reserved_held;        /* tenant reservation not yet refunded */
     char *name, *lang;
     atto_protocol *proto, *pending;
+    uint64_t deadline;        /* while pending waits: give it up at this time; 0 = no limit */
     uint32_t old_mail;        /* while pending: queued messages up to the last one only proto can read */
     uint32_t old_staged;      /* while pending: messages in `incoming` that only proto can read */
     msg_t *incoming;          /* mail for this actor from turns that have not ended */
@@ -572,6 +594,7 @@ struct atto_system {
     uint32_t nfree, capfree;
     uint32_t rr;
     uint64_t turn_seq;
+    uint64_t next_deadline;   /* no actor's deadline is earlier; 0 = none has one */
     queue_t outbox;
     control_t *controls;
     uint32_t ctl_head, ctl_n, ctl_cap;
@@ -710,6 +733,30 @@ static void incoming_remove(atto_system *sys, msg_t *m) {
     m->to_next = NULL; m->to_at = NULL;
 }
 
+/* End an upgrade without switching. The current protocol and all mail stay. */
+static void drop_upgrade(atto_system *sys, uint32_t slot, int32_t reason) {
+    actor_t *a = sys->slots[slot];
+    atto_protocol_destroy(a->pending);
+    a->pending = NULL;
+    a->deadline = 0;
+    control_push(sys, make_id(slot, a->generation), ATTO_CONTROL_ROLLED_BACK, reason);
+}
+
+/* Give up the upgrades whose time is over. Every call that depends on whether an
+ * upgrade waits starts with this. It reads no clock while none has a limit. */
+static void drop_late_upgrades(atto_system *sys) {
+    if (!sys->next_deadline) return;
+    uint64_t now = NOW_MS(), next = 0;
+    if (now < sys->next_deadline) return;
+    for (uint32_t i = 0; i < sys->nslots; i++) {
+        uint64_t d = sys->slots[i]->deadline;
+        if (!d) continue;
+        if (d <= now) drop_upgrade(sys, i, ATTO_E_TIMEOUT);
+        else if (!next || d < next) next = d;
+    }
+    sys->next_deadline = next;
+}
+
 /* Retire an incarnation: scrub, refund exactly once, revoke tickets, drop mail. */
 static void actor_retire(atto_system *sys, uint32_t slot, int32_t final_state, int32_t control_kind, int32_t detail) {
     actor_t *a = sys->slots[slot];
@@ -732,7 +779,7 @@ static void actor_retire(atto_system *sys, uint32_t slot, int32_t final_state, i
     a->start_pending = a->stop_pending = 0;
     a->turn = 0;
     atto_protocol_destroy(a->proto); a->proto = NULL;
-    atto_protocol_destroy(a->pending); a->pending = NULL;
+    atto_protocol_destroy(a->pending); a->pending = NULL; a->deadline = 0;
     if (control_kind) control_push(sys, id, control_kind, detail);
     if (a->generation != UINT32_MAX)  /* wrapping would re-admit an old id: retire the slot forever instead */
         push_u32(&sys->free_slots, &sys->nfree, &sys->capfree, slot);
@@ -904,6 +951,7 @@ atto_status atto_actor_state(atto_system *sys, atto_actor_id id, int32_t *out) {
 atto_status atto_actor_upgrade(atto_system *sys, atto_actor_id id, const atto_protocol *next) {
     if (!sys || !next) return ATTO_E_INVALID_ARG;
     MUTEX_LOCK(&sys->mu);
+    drop_late_upgrades(sys);
     atto_status st = ATTO_OK;
     actor_t *a = actor_lookup(sys, id, &st, 0);
     if (!a) goto out;
@@ -921,6 +969,22 @@ atto_status atto_actor_upgrade(atto_system *sys, atto_actor_id id, const atto_pr
     a->old_staged = 0;   /* a turn that has not ended may have sent old mail: its send returned ATTO_OK */
     for (const msg_t *m = a->incoming; m; m = m->to_next)
         if (!next_reads(a, m->type, m->kind)) a->old_staged++;
+out:
+    MUTEX_UNLOCK(&sys->mu);
+    return st;
+}
+
+atto_status atto_actor_upgrade_limit(atto_system *sys, atto_actor_id id, int64_t wait_ms) {
+    if (!sys) return ATTO_E_INVALID_ARG;
+    MUTEX_LOCK(&sys->mu);
+    drop_late_upgrades(sys);
+    atto_status st = ATTO_OK;
+    actor_t *a = actor_lookup(sys, id, &st, 0);
+    if (!a) goto out;
+    if (!a->pending || (a->turn && a->turn_kind == ATTO_TURN_MIGRATE)) { st = ATTO_E_STATE; goto out; }
+    if (wait_ms <= 0) { drop_upgrade(sys, (uint32_t)((id >> 32) - 1), ATTO_E_TIMEOUT); goto out; }
+    a->deadline = NOW_MS() + (uint64_t)wait_ms;
+    if (!sys->next_deadline || a->deadline < sys->next_deadline) sys->next_deadline = a->deadline;
 out:
     MUTEX_UNLOCK(&sys->mu);
     return st;
@@ -996,7 +1060,7 @@ atto_status atto_actor_abi_json(atto_system *sys, atto_actor_id id, char *buf, u
     actor_t *a = actor_lookup(sys, id, &st, 0);
     if (!a) goto out;
     sb_put(&b, "{\"format\":\"atto-actor-host-v1\",\"abi_version\":");
-    sb_str(&b, "1.1");
+    sb_str(&b, "1.2");
     sb_put(&b, ",\"profile\":\"language-host\",\"substrate\":"); sb_str(&b, sys->substrate);
     sb_put(&b, ",\"guest_language\":"); sb_str(&b, a->lang);
     sb_put(&b, ",\"actor\":"); sb_str(&b, a->name);
@@ -1053,6 +1117,7 @@ static atto_status host_send(atto_system *sys, atto_actor_id to, const char *typ
                              uint32_t len, atto_ask_id *ask_out) {
     if (!sys || !type) return ATTO_E_INVALID_ARG;
     MUTEX_LOCK(&sys->mu);
+    drop_late_upgrades(sys);
     atto_status st = ATTO_OK;
     actor_t *a = actor_lookup(sys, to, &st, 1);
     if (!a) goto out;
@@ -1164,6 +1229,7 @@ static actor_t *turn_lookup(atto_system *sys, atto_turn_id turn, uint32_t *slot_
 atto_status atto_next_turn(atto_system *sys, atto_turn_id *out) {
     if (!sys || !out) return ATTO_E_INVALID_ARG;
     MUTEX_LOCK(&sys->mu);
+    drop_late_upgrades(sys);
     atto_status st = ATTO_IDLE;
     for (uint32_t k = 0; k < sys->nslots; k++) {
         uint32_t slot = (sys->rr + k) % sys->nslots;
@@ -1202,8 +1268,7 @@ atto_status atto_next_turn(atto_system *sys, atto_turn_id *out) {
             if (need > a->heap_used) {
                 if (need + a->ticket_charge > a->max_heap || heap_commit(a, need) != ATTO_OK) {
                     msg_free(m); free(snap);
-                    atto_protocol_destroy(a->pending); a->pending = NULL;
-                    control_push(sys, make_id(slot, a->generation), ATTO_CONTROL_ROLLED_BACK, ATTO_E_BUDGET);
+                    drop_upgrade(sys, slot, ATTO_E_BUDGET);
                     k--;   /* same actor again: its mail still waits */
                     continue;
                 }
@@ -1213,6 +1278,7 @@ atto_status atto_next_turn(atto_system *sys, atto_turn_id *out) {
             a->snap_used = a->heap_used;
             if (need > a->heap_used) a->heap_used = (uint32_t)need;
             a->turn_kind = ATTO_TURN_MIGRATE;
+            a->deadline = 0;   /* the wait is over */
             a->turn_msg = m;
         } else {
             a->turn_kind = ATTO_TURN_MESSAGE;
@@ -1295,6 +1361,7 @@ atto_status atto_turn_send(atto_system *sys, atto_turn_id turn, atto_actor_id to
                            const uint8_t *payload, uint32_t len) {
     if (!sys || !type) return ATTO_E_INVALID_ARG;
     MUTEX_LOCK(&sys->mu);
+    drop_late_upgrades(sys);
     uint32_t slot;
     actor_t *a = turn_lookup(sys, turn, &slot);
     atto_status st = a ? turn_send_locked(sys, a, slot, to, type, payload, len) : ATTO_E_NOT_IN_TURN;
@@ -1305,6 +1372,7 @@ atto_status atto_turn_send(atto_system *sys, atto_turn_id turn, atto_actor_id to
 atto_status atto_turn_reply(atto_system *sys, atto_turn_id turn, const char *type, const uint8_t *payload, uint32_t len) {
     if (!sys || !type) return ATTO_E_INVALID_ARG;
     MUTEX_LOCK(&sys->mu);
+    drop_late_upgrades(sys);
     atto_status st = ATTO_OK;
     uint32_t slot;
     actor_t *a = turn_lookup(sys, turn, &slot);
@@ -1365,9 +1433,7 @@ atto_status atto_turn_end(atto_system *sys, atto_turn_id turn, atto_status outco
             if (a->heap_used > a->snap_used) memset(a->heap + a->snap_used, 0, a->heap_used - a->snap_used);
             if (a->snap_used) memcpy(a->heap, a->snap, a->snap_used);
             a->heap_used = a->snap_used;
-            atto_protocol_destroy(a->pending);
-            a->pending = NULL;
-            control_push(sys, id, ATTO_CONTROL_ROLLED_BACK, outcome);
+            drop_upgrade(sys, slot, outcome);
         }
         if (a->snap) { scrub(a->snap, a->snap_used); free(a->snap); }
         a->snap = NULL; a->snap_used = 0;
@@ -1422,6 +1488,7 @@ atto_status atto_host_recv(atto_system *sys, atto_actor_id *sender, char *tb, ui
 atto_status atto_next_control(atto_system *sys, atto_actor_id *actor, int32_t *kind, int32_t *detail) {
     if (!sys) return ATTO_E_INVALID_ARG;
     MUTEX_LOCK(&sys->mu);
+    drop_late_upgrades(sys);
     atto_status st = ATTO_IDLE;
     if (sys->ctl_n) {
         control_t c = sys->controls[sys->ctl_head];
@@ -1601,6 +1668,7 @@ static ticket_t *ticket_lookup(atto_system *sys, atto_ticket_id id, uint32_t *id
 atto_status atto_wake(atto_system *sys, atto_ticket_id ticket, const char *type, const uint8_t *payload, uint32_t len) {
     if (!sys || !type) return ATTO_E_INVALID_ARG;
     MUTEX_LOCK(&sys->mu);
+    drop_late_upgrades(sys);
     atto_status st = ATTO_OK;
     uint32_t idx;
     ticket_t *t = ticket_lookup(sys, ticket, &idx);

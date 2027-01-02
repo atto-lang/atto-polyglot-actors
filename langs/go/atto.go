@@ -48,6 +48,7 @@ const (
 	GuestFault  = -15
 	NoMemory    = -16
 	NoReply     = -17
+	Timeout     = -18
 )
 
 const (
@@ -571,6 +572,13 @@ func (rt *Runtime) Upgrade(id ActorID, p *Protocol, h Handler) error {
 	}
 	rt.pending[id] = slot{h, p}
 	return nil
+}
+
+// UpgradeLimit rolls a waiting upgrade back if its MIGRATE turn has not started in waitMs from
+// now, or at once for 0. The old handler keeps all mail, and Controls reports ControlRolledBack
+// with Timeout. It fails with State if no upgrade waits.
+func (rt *Runtime) UpgradeLimit(id ActorID, waitMs int64) error {
+	return check(C.atto_actor_upgrade_limit(rt.s, C.atto_actor_id(id), C.int64_t(waitMs)), "upgradeLimit")
 }
 
 func (rt *Runtime) Send(to ActorID, ty string, payload []byte) error {

@@ -135,6 +135,26 @@ class AttoActorsTest < Minitest::Test
     assert_equal [A::CONTROL[:upgraded]], @rt.controls.map { |c| c[1] }
   end
 
+  def test_upgrade_that_waits_too_long
+    a = @rt.spawn("a", A::Protocol.new(**COUNTER), &counter)
+    v2 = A::Protocol.new(receives: { "Get" => "unit" }, sends: { "Value" => "f64" }, state_version: 2)
+    ran = []
+    @rt.send_msg(a, "Inc", 5)
+    @rt.upgrade(a, v2) { ran << :given_up }
+    @rt.upgrade_limit(a, 60_000)
+    assert_status(:ATTO_E_PROTOCOL) { @rt.send_msg(a, "Inc", 1) } # it still waits
+    @rt.upgrade_limit(a, 0)
+    assert_equal [[a, A::CONTROL[:rolled_back], A::S[:ATTO_E_TIMEOUT]]], @rt.controls
+    assert_status(:ATTO_E_STATE) { @rt.upgrade_limit(a, 0) }
+    @rt.send_msg(a, "Inc", 2)
+    @rt.send_msg(a, "Get")
+    @rt.run
+    assert_equal 7, A.decode("i64", @rt.recv[2]) # no mail was lost
+    @rt.upgrade(a, v2) { ran << :next }
+    @rt.run
+    assert_equal [:next], ran
+  end
+
   def test_old_handler_answers_what_it_was_asked
     proto = ->(kind, v) { A::Protocol.new(receives: { Get: :unit }, sends: { Value: kind }, answers: { Get: :Value }, state_version: v) }
     a = @rt.spawn("a", proto.call(:i64, 1)) { |t| t.reply("Value", 5) }

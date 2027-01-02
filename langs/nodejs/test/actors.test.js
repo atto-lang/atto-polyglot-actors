@@ -114,6 +114,26 @@ test('hot upgrade with rollback', () => {
   rt.close();
 });
 
+test('an upgrade that waits too long', () => {
+  const rt = new Runtime();
+  const a = rt.spawn('a', new Protocol(COUNTER), counter);
+  const v2 = new Protocol({ receives: { Get: 'unit' }, sends: { Value: 'f64' }, stateVersion: 2 });
+  const ran = [];
+  rt.send(a, 'Inc', 5n);
+  rt.upgrade(a, v2, () => ran.push('given up'));
+  rt.upgradeLimit(a, 60000);
+  rejects(() => rt.send(a, 'Inc', 1n), Status.ATTO_E_PROTOCOL); // it still waits
+  rt.upgradeLimit(a, 0);
+  assert.deepStrictEqual(rt.controls().map((c) => [c.actor, c.kind, c.detail]), [[a, Control.ROLLED_BACK, Status.ATTO_E_TIMEOUT]]);
+  rejects(() => rt.upgradeLimit(a, 0), Status.ATTO_E_STATE);
+  rt.send(a, 'Inc', 2n); rt.send(a, 'Get'); rt.run();
+  assert.strictEqual(codec.i64.dec(rt.recv().payload), 7n); // no mail was lost
+  rt.upgrade(a, v2, () => ran.push('next'));
+  rt.run();
+  assert.deepStrictEqual(ran, ['next']);
+  rt.close();
+});
+
 test('the old handler answers what it was asked', () => {
   const rt = new Runtime();
   const proto = (kind, stateVersion) => new Protocol({ receives: { Get: 'unit' }, sends: { Value: kind }, answers: { Get: 'Value' }, stateVersion });

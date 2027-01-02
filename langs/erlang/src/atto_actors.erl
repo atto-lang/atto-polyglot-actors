@@ -11,7 +11,7 @@
 
 -compile({no_auto_import, [spawn/4]}).
 
--export([new/0, new/2, close/1, protocol/1, spawn/4, spawn/5, spawn/6, upgrade/4,
+-export([new/0, new/2, close/1, protocol/1, spawn/4, spawn/5, spawn/6, upgrade/4, upgrade_limit/3,
          ask/4, ask_poll/2, ask_cancel/1, ask_cancel/2, call/4, encode_value/1, decode_value/1,
          is_start/1, is_stop/1,
          send/4, send_raw/4, stop/2, state/2, run_once/1, run/1, recv/1, controls/1,
@@ -30,7 +30,8 @@ status(0) -> ok; status(1) -> idle; status(-1) -> invalid_arg; status(-2) -> abi
 status(-3) -> no_such_actor; status(-4) -> stale; status(-5) -> not_in_turn; status(-6) -> protocol;
 status(-7) -> payload; status(-8) -> budget; status(-9) -> admission; status(-10) -> bounds;
 status(-11) -> mailbox_full; status(-12) -> buffer; status(-13) -> ticket; status(-14) -> state;
-status(-15) -> guest_fault; status(-16) -> no_memory; status(-17) -> no_reply; status(S) -> S.
+status(-15) -> guest_fault; status(-16) -> no_memory; status(-17) -> no_reply; status(-18) -> timeout;
+status(S) -> S.
 
 check(ok, _) -> ok;
 check({ok, V}, _) -> V;
@@ -157,6 +158,11 @@ upgrade(#{actors := A}, Id, _, _) when element(1, map_get(Id, A)) =:= native ->
 upgrade(Rt = #{sys := S, pending := Pd}, Id, Proto = #{ptr := P}, Handler) ->
     check(atto_actors_nif:actor_upgrade(S, Id, P), upgrade),
     Rt#{pending := Pd#{Id => {Handler, Proto}}}.
+
+%% Roll a waiting upgrade back if its MIGRATE turn has not started in WaitMs from now, or at once
+%% for 0. The old handler keeps all mail, and controls/1 reports {Id, rolled_back, timeout}.
+%% Fails with state if no upgrade waits.
+upgrade_limit(#{sys := S}, Id, WaitMs) -> check(atto_actors_nif:actor_upgrade_limit(S, Id, WaitMs), upgrade_limit).
 
 %% ---- compiled Atto actors ----------------------------------------------------------
 

@@ -3,7 +3,7 @@
 -export([abi_version/0, system_create/3, system_destroy/1, system_stats/1,
          protocol_create/0, protocol_receives/3, protocol_sends/3, protocol_answers/3, protocol_state/2, protocol_field/4,
          actor_spawn/6, actor_stop/2, protocol_on_start/2, protocol_on_stop/1, value_validate/1,
-         ask/4, ask_poll/2, ask_cancel/2, turn_reply/4, actor_state/2, actor_upgrade/3, actor_abi_json/2,
+         ask/4, ask_poll/2, ask_cancel/2, turn_reply/4, actor_state/2, actor_upgrade/3, actor_upgrade_limit/3, actor_abi_json/2,
          send/4, next_turn/1, turn_open/2, turn_send/5, turn_end/3, host_recv/1, next_control/1,
          heap_get/4, heap_set/5, turn_ticket/2, wake/4, ticket_cancel/2,
          native_image_load/3, native_image_describe/2, native_spawn/7, native_publish/3, native_run_turn/2]).
@@ -41,6 +41,7 @@ turn_reply(_, _, _, _) -> ?NIF.
 actor_stop(_, _) -> ?NIF.
 actor_state(_, _) -> ?NIF.
 actor_upgrade(_, _, _) -> ?NIF.
+actor_upgrade_limit(_, _, _) -> ?NIF.
 actor_abi_json(_, _) -> ?NIF.
 send(_, _, _, _) -> ?NIF.
 next_turn(_) -> ?NIF.
