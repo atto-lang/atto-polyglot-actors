@@ -1,5 +1,6 @@
 # Actors from atto-source.llvm and atto-source.cranelift, hot-swapped in this
-# repository's host for every pairing of the two compilers.
+# repository's host for every pairing of the two compilers. Pushes and pull
+# requests use fixed compiler commits; the nightly run uses the newest main of both.
 name: native images from both compilers
 
 on:
@@ -13,6 +14,8 @@ on:
       - '.github/workflows/native-images.yml'
   pull_request:
     paths: *paths
+  schedule:
+    - cron: '23 9 * * *'
   workflow_dispatch:
     inputs:
       llvm_ref:
@@ -33,14 +36,14 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: atto-lang/atto-source.llvm
-          ref: ${{ inputs.llvm_ref || '7e987ba6c41b5b4bb06cf30ad22a31370f081353' }}
+          ref: ${{ inputs.llvm_ref || github.event_name == 'schedule' && 'main' || '7e987ba6c41b5b4bb06cf30ad22a31370f081353' }}
           path: _llvm
           persist-credentials: false
       - name: atto-source.cranelift
         uses: actions/checkout@v5
         with:
           repository: atto-lang/atto-source.cranelift
-          ref: ${{ inputs.cranelift_ref || 'e1e1a851cbea15f28ecb14845de8129184084642' }}
+          ref: ${{ inputs.cranelift_ref || github.event_name == 'schedule' && 'main' || 'e1e1a851cbea15f28ecb14845de8129184084642' }}
           path: _cranelift
           persist-credentials: false
       - name: Record the three commits
