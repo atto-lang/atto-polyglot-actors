@@ -101,6 +101,9 @@ static ERL_NIF_TERM n_protocol_receives(ErlNifEnv *env, int argc, const ERL_NIF_
 static ERL_NIF_TERM n_protocol_sends(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc; PROTO(0, p); STR(1, ty); STR(2, k); return status(env, atto_protocol_sends(p, ty, k));
 }
+static ERL_NIF_TERM n_protocol_answers(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc; PROTO(0, p); STR(1, request); STR(2, answer); return status(env, atto_protocol_answers(p, request, answer));
+}
 static ERL_NIF_TERM n_protocol_state(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc; PROTO(0, p); U32(1, v); return status(env, atto_protocol_state(p, v));
 }
@@ -152,20 +155,22 @@ static ERL_NIF_TERM n_ask(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     atto_status st = atto_ask(s, to, ty, b.data, (uint32_t)b.size, &k);
     return st ? status(env, st) : ok2(env, u64(env, k));
 }
-/* pending | {ok, Outcome, Type, Payload} | {error, Status} */
+/* pending | {ok, Outcome} | {ok, Type, Payload, Kind} | {error, Status} */
 static ERL_NIF_TERM n_ask_poll(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc; SYS(0, s); U64(1, k); int32_t outcome = 0; uint32_t tl = 0, pl = 0;
     atto_status st = atto_ask_poll(s, k, &outcome, NULL, 0, &tl, NULL, 0, &pl);
     if (st == ATTO_IDLE) return enif_make_atom(env, "pending");
-    if (st == ATTO_OK) return enif_make_tuple4(env, A_OK, enif_make_int(env, outcome), bin(env, "", 0), bin(env, "", 0));
+    if (st == ATTO_OK) return enif_make_tuple2(env, A_OK, enif_make_int(env, outcome));
     if (st != ATTO_E_BUFFER) return status(env, st);
+    const char *kind = atto_ask_kind(s, k);
+    if (!kind) kind = "bytes";
     char *tb = enif_alloc(tl + 1);
     ERL_NIF_TERM payload; unsigned char *pb = enif_make_new_binary(env, pl, &payload);
     st = atto_ask_poll(s, k, &outcome, tb, tl + 1, &tl, pl ? pb : NULL, pl, &pl);
     ERL_NIF_TERM type = bin(env, tb, tl);
     enif_free(tb);
     if (st) return status(env, st);
-    return enif_make_tuple4(env, A_OK, enif_make_int(env, outcome), type, payload);
+    return enif_make_tuple4(env, A_OK, type, payload, bin(env, kind, strlen(kind)));
 }
 static ERL_NIF_TERM n_ask_cancel(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc; SYS(0, s); U64(1, k); return status(env, atto_ask_cancel(s, k));
@@ -303,6 +308,7 @@ static ErlNifFunc funcs[] = {
     {"system_destroy", 1, n_system_destroy, 0}, {"system_stats", 1, n_system_stats, 0},
     {"protocol_create", 0, n_protocol_create, 0}, {"protocol_receives", 3, n_protocol_receives, 0},
     {"protocol_sends", 3, n_protocol_sends, 0}, {"protocol_state", 2, n_protocol_state, 0},
+    {"protocol_answers", 3, n_protocol_answers, 0},
     {"protocol_field", 4, n_protocol_field, 0}, {"actor_spawn", 6, n_actor_spawn, 0},
     {"protocol_on_start", 2, n_protocol_on_start, 0}, {"protocol_on_stop", 1, n_protocol_on_stop, 0},
     {"value_validate", 1, n_value_validate, 0}, {"ask", 4, n_ask, 0}, {"ask_poll", 2, n_ask_poll, 0},

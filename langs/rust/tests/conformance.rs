@@ -139,6 +139,20 @@ fn old_mail_finishes_on_the_old_handler() {
 }
 
 #[test]
+fn old_handler_answers_what_it_was_asked() {
+    let proto = |kind, version| Protocol::new().unwrap().receives("Get", "unit").unwrap().sends("Value", kind).unwrap()
+        .answers("Get", "Value").unwrap().state(version).unwrap();
+    let mut rt = Runtime::new("native", 64 << 20).unwrap();
+    let a = rt.spawn("a", proto("i64", 1), 65536, |t| { t.reply("Value", Value::I64(5))?; Ok(()) }).unwrap();
+    let asked = rt.ask(a, "Get", Value::Unit).unwrap();
+    rt.upgrade(a, proto("f64", 2), |t| { if !t.is_migration() { t.reply("Value", Value::F64(2.5))?; } Ok(()) }).unwrap();
+    assert_eq!(rt.ask(a, "Get", Value::Unit).unwrap_err().status, status::PROTOCOL); // its answer is changing
+    rt.run().unwrap();
+    assert_eq!(rt.poll(&asked).unwrap().unwrap().value, Value::I64(5)); // though the actor now sends f64
+    assert_eq!(rt.call(a, "Get", Value::Unit).unwrap().value, Value::F64(2.5));
+}
+
+#[test]
 fn actor_description() {
     let mut rt = Runtime::new("native", 64 << 20).unwrap();
     let a = rt.spawn("counter", counter_proto(), 65536, counter).unwrap();

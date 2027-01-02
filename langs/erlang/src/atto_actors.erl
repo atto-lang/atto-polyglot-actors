@@ -102,6 +102,9 @@ dv_map(N, <<KL:32/little, K:KL/binary, R/binary>>, Acc) -> {V, R1} = dv(R), dv_m
 %% ---- protocol --------------------------------------------------------------------
 
 %% protocol(#{receives => #{Type => Kind}, sends => ..., state => N, fields => #{Name => {Kind, Off}}})
+%% answers => #{Request => Answer | [Answer]} declares the possible answers of a request. A reply of
+%% another type is refused, and an upgrade that changes the answers lets the old handler finish the
+%% requests it was sent.
 protocol(Spec) ->
     P = check(atto_actors_nif:protocol_create(), protocol_create),
     Bin = fun(X) when is_atom(X) -> atom_to_binary(X, utf8); (X) -> iolist_to_binary(X) end,
@@ -110,6 +113,9 @@ protocol(Spec) ->
     Snd = Norm(maps:get(sends, Spec, #{})),
     [check(atto_actors_nif:protocol_receives(P, T, K), {receives, T}) || {T, K} <- lists:sort(maps:to_list(Rec))],
     [check(atto_actors_nif:protocol_sends(P, T, K), {sends, T}) || {T, K} <- lists:sort(maps:to_list(Snd))],
+    Types = fun([C | _] = Str) when is_integer(C) -> [Str]; (L) when is_list(L) -> L; (X) -> [X] end,
+    [check(atto_actors_nif:protocol_answers(P, Bin(R), Bin(T)), {answers, R, T})
+     || {R, Ts} <- lists:sort(maps:to_list(maps:get(answers, Spec, #{}))), T <- Types(Ts)],
     check(atto_actors_nif:protocol_state(P, maps:get(state, Spec, 1)), state),
     Fields = maps:from_list([{Bin(N), {Bin(K), O}} || {N, {K, O}} <- maps:to_list(maps:get(fields, Spec, #{}))]),
     [check(atto_actors_nif:protocol_field(P, N, K, O), {field, N}) || {N, {K, O}} <- lists:sort(maps:to_list(Fields))],
@@ -221,18 +227,13 @@ ask(#{sys := S, actors := A}, To, Type, Value) ->
                {ok, {_, #{receives := R}}} -> maps:get(iolist_to_binary(Type), R, undefined);
                error -> undefined
            end,
-    #{sys => S, id => check(atto_actors_nif:ask(S, To, Type, encode(Kind, Value)), {ask, Type}), actor => To}.
+    #{sys => S, id => check(atto_actors_nif:ask(S, To, Type, encode(Kind, Value)), {ask, Type})}.
 
-ask_poll(#{actors := A}, #{sys := S, id := Id, actor := To}) ->
+ask_poll(_Rt, #{sys := S, id := Id}) ->
     case atto_actors_nif:ask_poll(S, Id) of
         pending -> pending;
-        {ok, 0, Type, Payload} ->
-            Kind = case maps:find(To, A) of
-                       {ok, {_, #{sends := Snd}}} -> maps:get(Type, Snd, <<"bytes">>);
-                       error -> <<"bytes">>
-                   end,
-            {ok, Type, decode(Kind, Payload)};
-        {ok, Outcome, _, _} -> erlang:error({atto, status(Outcome), ask});
+        {ok, Type, Payload, Kind} -> {ok, Type, decode(Kind, Payload)}; % the kind it was sent as
+        {ok, Outcome} -> erlang:error({atto, status(Outcome), ask});
         E -> check(E, ask_poll)
     end.
 

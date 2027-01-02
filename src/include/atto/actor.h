@@ -50,7 +50,7 @@ extern "C" {
 #endif
 
 #define ATTO_ABI_MAJOR 1u
-#define ATTO_ABI_MINOR 0u
+#define ATTO_ABI_MINOR 1u
 
 /* ---------------------------------------------------------------- status */
 
@@ -153,6 +153,16 @@ ATTO_API atto_status atto_protocol_create(atto_protocol **out);
 ATTO_API void        atto_protocol_destroy(atto_protocol *proto);
 ATTO_API atto_status atto_protocol_receives(atto_protocol *proto, const char *type, const char *payload_kind);
 ATTO_API atto_status atto_protocol_sends(atto_protocol *proto, const char *type, const char *payload_kind);
+/*
+ * Declares that `request` (already in receives) is answered with `answer` (already
+ * in sends). Call it once for each possible answer. It has two effects:
+ *  - atto_turn_reply to that request takes only its declared answers;
+ *  - an upgrade that changes the answers, or a payload kind of one, makes the
+ *    request old mail, so the code that was asked also answers (atto_actor_upgrade).
+ * A request without a declaration behaves as before: the runtime cannot tell that
+ * its answer changed. Declaring one for the first time counts as a change.
+ */
+ATTO_API atto_status atto_protocol_answers(atto_protocol *proto, const char *request, const char *answer);
 ATTO_API atto_status atto_protocol_state(atto_protocol *proto, uint32_t schema_version);
 ATTO_API atto_status atto_protocol_field(atto_protocol *proto, const char *name, const char *kind, uint32_t offset);
 /* Lifecycle. on_start: the actor's first turn is a START turn whose payload is
@@ -208,7 +218,7 @@ ATTO_API atto_status atto_actor_state(atto_system *sys, atto_actor_id actor, int
 /*
  * Hot upgrade (chapter 27 §3). next.schema_version must be greater than the
  * current one. An upgrade never discards mail that only the current
- * protocol can read:
+ * protocol can read. A request whose declared answers changed counts as such:
  *  - queued messages run on the current protocol up to and including the last
  *    such message, also one sent by a turn that had not ended yet;
  *  - then comes a MIGRATE turn, and the mail behind it runs on the next one.
@@ -246,12 +256,16 @@ ATTO_API atto_status atto_send(atto_system *sys, atto_actor_id to, const char *t
  * ATTO_IDLE while pending; ATTO_OK once settled (then consumed, *outcome set,
  * reply copied when outcome is ATTO_OK). Buffer protocol as atto_host_recv.
  * A cancelled ask settles silently; polling it is ATTO_E_TICKET.
+ * atto_ask_kind names the payload kind of a reply that waits to be polled, or is
+ * NULL if there is none. Call it before the poll that takes the reply. Do not look
+ * the kind up in the actor's protocol: the actor may have been upgraded since.
  */
 ATTO_API atto_status atto_ask(atto_system *sys, atto_actor_id to, const char *type,
                               const uint8_t *payload, uint32_t len, atto_ask_id *out);
 ATTO_API atto_status atto_ask_poll(atto_system *sys, atto_ask_id ask, int32_t *outcome,
                                    char *type_buf, uint32_t type_cap, uint32_t *type_len,
                                    uint8_t *payload_buf, uint32_t payload_cap, uint32_t *payload_len);
+ATTO_API const char *atto_ask_kind(atto_system *sys, atto_ask_id ask);
 ATTO_API atto_status atto_ask_cancel(atto_system *sys, atto_ask_id ask);
 
 /*

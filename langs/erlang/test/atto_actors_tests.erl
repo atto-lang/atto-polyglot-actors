@@ -119,6 +119,27 @@ old_mail_finishes_on_the_old_handler_test() ->
     ?assertEqual([upgraded], [K || {_, K, _} <- atto_actors:controls(Rt3)]),
     atto_actors:close(Rt3).
 
+old_handler_answers_what_it_was_asked_test() ->
+    Proto = fun(Kind, Version) ->
+        atto_actors:protocol(#{receives => #{'Get' => unit}, sends => #{'Value' => Kind},
+                               answers => #{'Get' => 'Value'}, state => Version})
+    end,
+    {A, Rt1} = atto_actors:spawn(atto_actors:new(), <<"a">>, Proto(i64, 1),
+                                 fun(T) -> atto_actors:reply(T, <<"Value">>, 5) end),
+    Asked = atto_actors:ask(Rt1, A, <<"Get">>, undefined),
+    Rt2 = atto_actors:upgrade(Rt1, A, Proto(f64, 2), fun(T) ->
+        case atto_actors:is_migration(T) of
+            true -> ok;
+            false -> atto_actors:reply(T, <<"Value">>, 2.5)
+        end
+    end),
+    ?assertError({atto, protocol, _}, atto_actors:ask(Rt2, A, <<"Get">>, undefined)), % its answer is changing
+    {_, Rt3} = atto_actors:run(Rt2),
+    ?assertEqual({ok, <<"Value">>, 5}, atto_actors:ask_poll(Rt3, Asked)),  % i64, though the actor now sends f64
+    {{<<"Value">>, V}, Rt4} = atto_actors:call(Rt3, A, <<"Get">>, undefined),
+    ?assertEqual(2.5, V),
+    atto_actors:close(Rt4).
+
 actor_description_test() ->
     Rt0 = atto_actors:new(),
     {A, Rt1} = atto_actors:spawn(Rt0, <<"counter">>, counter_proto(), fun counter/1),

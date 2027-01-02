@@ -66,6 +66,7 @@ _protocol_create = _fn("atto_protocol_create", i32, C.POINTER(_proto))
 _protocol_destroy = _fn("atto_protocol_destroy", None, _proto)
 _protocol_receives = _fn("atto_protocol_receives", i32, _proto, _cs, _cs)
 _protocol_sends = _fn("atto_protocol_sends", i32, _proto, _cs, _cs)
+_protocol_answers = _fn("atto_protocol_answers", i32, _proto, _cs, _cs)
 _protocol_state = _fn("atto_protocol_state", i32, _proto, u32)
 _protocol_field = _fn("atto_protocol_field", i32, _proto, _cs, _cs, u32)
 _protocol_on_start = _fn("atto_protocol_on_start", i32, _proto, _cs)
@@ -74,6 +75,7 @@ _value_validate = _fn("atto_value_validate", i32, u8p, u32)
 _actor_spawn = _fn("atto_actor_spawn", i32, _sys, _cs, _cs, _proto, u8p, u32, u64, u32, C.POINTER(u64))
 _ask = _fn("atto_ask", i32, _sys, u64, _cs, u8p, u32, C.POINTER(u64))
 _ask_poll = _fn("atto_ask_poll", i32, _sys, u64, C.POINTER(i32), C.c_char_p, u32, C.POINTER(u32), u8p, u32, C.POINTER(u32))
+_ask_kind = _fn("atto_ask_kind", _cs, _sys, u64)
 _ask_cancel = _fn("atto_ask_cancel", i32, _sys, u64)
 _turn_reply = _fn("atto_turn_reply", i32, _sys, u64, _cs, u8p, u32)
 _actor_stop = _fn("atto_actor_stop", i32, _sys, u64)
@@ -247,7 +249,8 @@ def _encode(kind, value):
 class Protocol:
     """Language-neutral actor protocol + state schema. Copied by the runtime at spawn."""
 
-    def __init__(self, receives=None, sends=None, state_version=1, fields=None, on_start=None, on_stop=False):
+    def __init__(self, receives=None, sends=None, state_version=1, fields=None, on_start=None, on_stop=False,
+                 answers=None):
         p = _proto()
         _check(_protocol_create(C.byref(p)), "atto_protocol_create")
         self._p = p
@@ -256,6 +259,8 @@ class Protocol:
             self.receives(t, k)
         for t, k in (sends or {}).items():
             self.sends(t, k)
+        for request, types in (answers or {}).items():
+            self.answers(request, *([types] if isinstance(types, str) else types))
         self.state(state_version)
         for name, (kind, off) in (fields or {}).items():
             self.field(name, kind, off)
@@ -284,6 +289,13 @@ class Protocol:
     def sends(self, type_, kind):
         _check(_protocol_sends(self._p, type_.encode(), kind.encode()), "sends " + type_)
         self.sends_kinds[type_] = kind
+        return self
+
+    def answers(self, request, *types):
+        """Declares the possible answers of a request. A reply of another type is refused, and an
+        upgrade that changes the answers lets the old handler finish the requests it was sent."""
+        for t in types:
+            _check(_protocol_answers(self._p, request.encode(), t.encode()), "answers %s -> %s" % (request, t))
         return self
 
     def state(self, version):
@@ -414,8 +426,8 @@ class Ticket:
 # ---- runtime ------------------------------------------------------------------
 
 class Ask:
-    def __init__(self, rt, ask_id, actor):
-        self._rt, self.id, self._actor = rt, ask_id, actor
+    def __init__(self, rt, ask_id):
+        self._rt, self.id = rt, ask_id
 
     def poll(self):
         """None while pending; (type, value) once replied; raises AttoError on any other outcome."""
@@ -427,11 +439,10 @@ class Ask:
         if st == ATTO_E_BUFFER:
             tb = C.create_string_buffer(tl.value + 1)
             pb = (C.c_uint8 * max(pl.value, 1))()
+            kind = (_ask_kind(s, self.id) or b"bytes").decode()  # the actor may have been upgraded since
             st = _ask_poll(s, self.id, C.byref(outcome), tb, tl.value + 1, C.byref(tl), pb, pl.value, C.byref(pl))
             _check(st, "ask_poll")
             type_ = tb.value.decode()
-            proto = self._rt._protocols.get(self._actor)
-            kind = proto.sends_kinds.get(type_, "bytes") if proto else "bytes"
             return type_, DECODERS[kind](bytes(pb[:pl.value]))
         _check(st, "ask_poll")
         _check(outcome.value, "ask")
@@ -603,7 +614,7 @@ class Runtime:
         b, n = _buf(_encode(proto.receives_kinds.get(type_) if proto else None, value))
         k = u64()
         _check(_ask(self._s, to, type_.encode(), b, n, C.byref(k)), "ask " + type_)
-        return Ask(self, k.value, to)
+        return Ask(self, k.value)
 
     def call(self, to, type_, value=None):
         """ask() then run turns on this thread until it settles. Returns (type, decoded value);

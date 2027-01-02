@@ -62,6 +62,25 @@ int main() {
     CHECK(rt.control(c) && c.kind == ATTO_CONTROL_UPGRADED);
     CHECK(!rt.control(c));
 
+    // The old handler also answers a request whose answer changed.
+    atto::Protocol q1, q2;
+    q1.receives("Get", "unit").sends("Value", "i64").answers("Get", "Value");
+    q2.receives("Get", "unit").sends("Value", "f64").answers("Get", "Value").state(2);
+    auto q = rt.spawn("q", q1, [](atto::Turn &t) { t.reply("Value", atto::i64(5)); });
+    auto asked = rt.ask(q, "Get");
+    rt.upgrade(q, q2, [](atto::Turn &t) { if (!t.is_migration()) t.reply("Value", atto::f64(2.5)); });
+    threw = false;
+    try { rt.ask(q, "Get"); } catch (const atto::Error &e) { threw = e.status == ATTO_E_PROTOCOL; }
+    CHECK(threw);
+    rt.run();
+    CHECK(rt.poll(asked, m) && m.kind == "i64" && atto::as_i64(m.payload) == 5);
+    m = rt.call(q, "Get");
+    CHECK(m.kind == "f64" && atto::as_f64(m.payload) == 2.5);
+    CHECK(rt.control(c) && c.kind == ATTO_CONTROL_UPGRADED);
+    rt.send(a, "Get");
+    rt.run();
+    CHECK(rt.recv(m) && m.kind.empty());
+
     // Merged from PR #1: echo over request/reply with structured values, plus lifecycle.
     atto::Protocol ep;
     ep.receives("Echo", "value").sends("Echoed", "value");

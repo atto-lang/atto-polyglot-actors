@@ -109,13 +109,15 @@ static napi_value f_protocol_entry(napi_env env, napi_callback_info info, int wh
     atto_status st;
     if (which == 0) st = atto_protocol_receives(PROTO(env, argv[0]), a, k);
     else if (which == 1) st = atto_protocol_sends(PROTO(env, argv[0]), a, k);
+    else if (which == 2) st = atto_protocol_answers(PROTO(env, argv[0]), a, k);
     else st = atto_protocol_field(PROTO(env, argv[0]), a, k, get_u32(env, argv[3]));
     free(a); free(k);
     return num(env, st);
 }
 static napi_value f_protocol_receives(napi_env env, napi_callback_info info) { return f_protocol_entry(env, info, 0); }
 static napi_value f_protocol_sends(napi_env env, napi_callback_info info) { return f_protocol_entry(env, info, 1); }
-static napi_value f_protocol_field(napi_env env, napi_callback_info info) { return f_protocol_entry(env, info, 2); }
+static napi_value f_protocol_answers(napi_env env, napi_callback_info info) { return f_protocol_entry(env, info, 2); }
+static napi_value f_protocol_field(napi_env env, napi_callback_info info) { return f_protocol_entry(env, info, 3); }
 static napi_value f_protocol_state(napi_env env, napi_callback_info info) {
     ARGS(2);
     return num(env, atto_protocol_state(PROTO(env, argv[0]), get_u32(env, argv[1])));
@@ -190,22 +192,26 @@ static napi_value f_ask(napi_env env, napi_callback_info info) {
     napi_value out[2] = {num(env, st), big(env, k)};
     return tuple(env, out, 2);
 }
-/* [status, outcome, type|null, payload|null] */
+/* [status, outcome, type|null, payload|null, payload kind|null] */
 static napi_value f_ask_poll(napi_env env, napi_callback_info info) {
     ARGS(2);
     atto_system *s = SYS(env, argv[0]); atto_ask_id k = get_big(env, argv[1]);
     int32_t outcome = 0; uint32_t tl = 0, pl = 0;
     atto_status st = atto_ask_poll(s, k, &outcome, NULL, 0, &tl, NULL, 0, &pl);
-    napi_value out[4] = {num(env, st), num(env, outcome), NULL, NULL};
-    napi_get_null(env, &out[2]); napi_get_null(env, &out[3]);
+    napi_value out[5] = {num(env, st), num(env, outcome), NULL, NULL, NULL};
+    napi_get_null(env, &out[2]); napi_get_null(env, &out[3]); napi_get_null(env, &out[4]);
     if (st == ATTO_E_BUFFER) {
+        const char *kind = atto_ask_kind(s, k);
         char *tb = malloc(tl + 1); uint8_t *pb = malloc(pl ? pl : 1);
         st = atto_ask_poll(s, k, &outcome, tb, tl + 1, &tl, pb, pl, &pl);
         out[0] = num(env, st); out[1] = num(env, outcome);
-        if (st == ATTO_OK) { napi_create_string_utf8(env, tb, tl, &out[2]); out[3] = buffer(env, pb, pl); }
+        if (st == ATTO_OK) {
+            napi_create_string_utf8(env, tb, tl, &out[2]); out[3] = buffer(env, pb, pl);
+            napi_create_string_utf8(env, kind ? kind : "bytes", NAPI_AUTO_LENGTH, &out[4]);
+        }
         free(tb); free(pb);
     }
-    return tuple(env, out, 4);
+    return tuple(env, out, 5);
 }
 static napi_value f_ask_cancel(napi_env env, napi_callback_info info) {
     ARGS(2); return num(env, atto_ask_cancel(SYS(env, argv[0]), get_big(env, argv[1])));
@@ -381,7 +387,7 @@ static napi_value init(napi_env env, napi_value exports) {
         EXPORT("abiVersion", f_abi_version), EXPORT("systemCreate", f_system_create),
         EXPORT("systemDestroy", f_system_destroy), EXPORT("systemStats", f_system_stats),
         EXPORT("protocolCreate", f_protocol_create), EXPORT("protocolReceives", f_protocol_receives),
-        EXPORT("protocolSends", f_protocol_sends), EXPORT("protocolState", f_protocol_state),
+        EXPORT("protocolSends", f_protocol_sends), EXPORT("protocolAnswers", f_protocol_answers), EXPORT("protocolState", f_protocol_state),
         EXPORT("protocolField", f_protocol_field), EXPORT("actorSpawn", f_actor_spawn),
         EXPORT("actorStop", f_actor_stop), EXPORT("actorState", f_actor_state),
         EXPORT("actorUpgrade", f_actor_upgrade), EXPORT("actorAbiJson", f_actor_abi_json),

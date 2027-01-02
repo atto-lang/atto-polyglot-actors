@@ -130,6 +130,18 @@ public final class ActorsTest {
         }
 
         try (Runtime rt = new Runtime()) {
+            long a = rt.spawn("a", new Protocol().receives("Get", "unit").sends("Value", "i64").answers("Get", "Value"),
+                t -> t.reply("Value", 5L));
+            Runtime.Ask asked = rt.ask(a, "Get", null);
+            rt.upgrade(a, new Protocol().receives("Get", "unit").sends("Value", "f64").answers("Get", "Value").state(2),
+                t -> { if (!t.isMigration()) t.reply("Value", 2.5); });
+            expect(Status.PROTOCOL, () -> rt.ask(a, "Get", null), "the answer of Get is changing");
+            rt.run();
+            check(asked.poll().value().equals(5L), "the old handler answered what it was asked");
+            check(rt.call(a, "Get", null).value().equals(2.5), "the new handler answers after the switch");
+        }
+
+        try (Runtime rt = new Runtime()) {
             String j = rt.abiJson(rt.spawn("counter", counterProto(), COUNTER));
             check(j.contains("\"substrate\":\"jvm\"") && j.contains("\"guest_language\":\"java\""), "actor description");
         }

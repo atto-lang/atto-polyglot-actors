@@ -47,6 +47,18 @@ public final class Protocol implements AutoCloseable {
         return this;
     }
 
+    /**
+     * Declares the possible answers of a request. A reply of another type is refused, and an upgrade
+     * that changes the answers lets the old handler finish the requests it was sent.
+     */
+    public Protocol answers(String request, String... types) {
+        try (Arena a = Arena.ofConfined()) {
+            for (String t : types)
+                Native.check(Native.call(Native.protocolAnswers, ptr, a.allocateFrom(request), a.allocateFrom(t)), "answers " + request + " -> " + t);
+        }
+        return this;
+    }
+
     public Protocol state(int version) {
         Native.check(Native.call(Native.protocolState, ptr, version), "state");
         return this;

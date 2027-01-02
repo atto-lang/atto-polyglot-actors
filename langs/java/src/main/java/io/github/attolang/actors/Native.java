@@ -36,6 +36,7 @@ final class Native {
     static final MethodHandle protocolDestroy = fn("atto_protocol_destroy", null, P);
     static final MethodHandle protocolReceives = fn("atto_protocol_receives", JAVA_INT, P, P, P);
     static final MethodHandle protocolSends = fn("atto_protocol_sends", JAVA_INT, P, P, P);
+    static final MethodHandle protocolAnswers = fn("atto_protocol_answers", JAVA_INT, P, P, P);
     static final MethodHandle protocolState = fn("atto_protocol_state", JAVA_INT, P, JAVA_INT);
     static final MethodHandle protocolField = fn("atto_protocol_field", JAVA_INT, P, P, P, JAVA_INT);
     static final MethodHandle actorSpawn = fn("atto_actor_spawn", JAVA_INT, P, P, P, P, P, JAVA_INT, JAVA_LONG, JAVA_INT, P);
@@ -44,6 +45,7 @@ final class Native {
     static final MethodHandle valueValidate = fn("atto_value_validate", JAVA_INT, P, JAVA_INT);
     static final MethodHandle ask = fn("atto_ask", JAVA_INT, P, JAVA_LONG, P, P, JAVA_INT, P);
     static final MethodHandle askPoll = fn("atto_ask_poll", JAVA_INT, P, JAVA_LONG, P, P, JAVA_INT, P, P, JAVA_INT, P);
+    static final MethodHandle askKind = fn("atto_ask_kind", P, P, JAVA_LONG);
     static final MethodHandle askCancel = fn("atto_ask_cancel", JAVA_INT, P, JAVA_LONG);
     static final MethodHandle turnReply = fn("atto_turn_reply", JAVA_INT, P, JAVA_LONG, P, P, JAVA_INT);
     static final MethodHandle actorStop = fn("atto_actor_stop", JAVA_INT, P, JAVA_LONG);
@@ -75,6 +77,16 @@ final class Native {
     static int call(MethodHandle h, Object... args) {
         try {
             return (int) h.invokeWithArguments(args);
+        } catch (Throwable t) {
+            throw new IllegalStateException("downcall failed", t);
+        }
+    }
+
+    /** The payload kind of the reply that waits to be polled. */
+    static String askKind(MemorySegment sys, long ask) {
+        try {
+            MemorySegment kind = (MemorySegment) askKind.invokeExact(sys, ask);
+            return kind.equals(MemorySegment.NULL) ? "bytes" : kind.reinterpret(Long.MAX_VALUE).getString(0);
         } catch (Throwable t) {
             throw new IllegalStateException("downcall failed", t);
         }

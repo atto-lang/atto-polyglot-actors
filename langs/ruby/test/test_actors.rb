@@ -135,6 +135,17 @@ class AttoActorsTest < Minitest::Test
     assert_equal [A::CONTROL[:upgraded]], @rt.controls.map { |c| c[1] }
   end
 
+  def test_old_handler_answers_what_it_was_asked
+    proto = ->(kind, v) { A::Protocol.new(receives: { Get: :unit }, sends: { Value: kind }, answers: { Get: :Value }, state_version: v) }
+    a = @rt.spawn("a", proto.call(:i64, 1)) { |t| t.reply("Value", 5) }
+    asked = @rt.ask(a, "Get")
+    @rt.upgrade(a, proto.call(:f64, 2)) { |t| t.reply("Value", 2.5) unless t.migration? }
+    assert_status(:ATTO_E_PROTOCOL) { @rt.ask(a, "Get") } # its answer is changing
+    @rt.run
+    assert_equal ["Value", 5], asked.poll # i64, though the actor now sends f64
+    assert_equal ["Value", 2.5], @rt.call(a, "Get")
+  end
+
   def test_actor_description
     a = @rt.spawn("counter", A::Protocol.new(**COUNTER), &counter)
     j = @rt.abi_json(a)

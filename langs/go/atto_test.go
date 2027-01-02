@@ -219,6 +219,41 @@ func TestOldMailFinishesOnTheOldHandler(t *testing.T) {
 	}
 }
 
+func TestOldHandlerAnswersWhatItWasAsked(t *testing.T) {
+	rt := newRT(t, 64<<20)
+	proto := func(kind string, version uint32) *Protocol {
+		p := MustProtocol(map[string]string{"Get": "unit"}, map[string]string{"Value": kind}, version, nil)
+		if err := p.Answers("Get", "Value"); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	a, _ := rt.Spawn("a", proto("i64", 1), func(t *Turn) error { return t.Reply("Value", EncodeI64(5)) }, 65536)
+	asked, err := rt.Ask(a, "Get", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = rt.Upgrade(a, proto("f64", 2), func(t *Turn) error {
+		if t.IsMigration() {
+			return nil
+		}
+		return t.Reply("Value", EncodeF64(2.5))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Ask(a, "Get", nil); status(err) != ProtocolErr {
+		t.Fatalf("the answer of Get is changing: %v", err)
+	}
+	rt.Run()
+	if r, err := asked.Poll(); err != nil || r == nil || r.Kind != "i64" || DecodeI64(r.Payload) != 5 {
+		t.Fatalf("asked before the upgrade: %v %v", r, err)
+	}
+	if r, err := rt.Call(a, "Get", nil); err != nil || r.Kind != "f64" || DecodeF64(r.Payload) != 2.5 {
+		t.Fatalf("asked after it: %v %v", r, err)
+	}
+}
+
 func TestActorDescription(t *testing.T) {
 	rt := newRT(t, 64<<20)
 	a, _ := rt.Spawn("counter", counterProto(), counter, 65536)

@@ -224,6 +224,18 @@ final class Protocol
         return $this;
     }
 
+    /**
+     * Declares the possible answers of a request. A reply of another type is refused, and an upgrade
+     * that changes the answers lets the old handler finish the requests it was sent.
+     */
+    public function answers(string $request, string ...$types): self
+    {
+        foreach ($types as $t) {
+            Native::check(Native::ffi()->atto_protocol_answers($this->ptr, $request, $t), "answers $request -> $t");
+        }
+        return $this;
+    }
+
     public function state(int $version): self
     {
         Native::check(Native::ffi()->atto_protocol_state($this->ptr, $version), 'state');
@@ -369,7 +381,7 @@ final class Ticket
 /** A one-shot reply ticket, settled exactly once by the core. */
 final class Ask
 {
-    public function __construct(private Runtime $rt, public readonly int $id, private int $actor) {}
+    public function __construct(private Runtime $rt, public readonly int $id) {}
 
     /** @return ?array{type: ?string, value: mixed} null while pending; throws AttoException on a non-OK outcome. */
     public function poll(): ?array
@@ -384,9 +396,9 @@ final class Ask
             $tn = $tl->cdata; $pn = $pl->cdata;
             $tb = $f->new('char[' . ($tn + 1) . ']');
             $pb = $f->new('uint8_t[' . max($pn, 1) . ']');
+            $kind = $f->atto_ask_kind($this->rt->sys, $this->id) ?? 'bytes'; // the actor may have been upgraded since
             Native::check($f->atto_ask_poll($this->rt->sys, $this->id, \FFI::addr($o), $tb, $tn + 1, \FFI::addr($tl), $pb, $pn, \FFI::addr($pl)), 'ask_poll');
             $type = \FFI::string($tb, $tn);
-            $kind = $this->rt->protocolOf($this->actor)->sends[$type] ?? 'bytes';
             return ['type' => $type, 'value' => Codec::decode($kind, $pn ? \FFI::string($pb, $pn) : '')];
         }
         Native::check($st, 'ask_poll');
@@ -582,7 +594,7 @@ final class Runtime
         [$b, $n] = Native::bytes(Codec::encode($kind, $value));
         $k = Native::cell('uint64_t');
         Native::check(Native::ffi()->atto_ask($this->sys, $to, $type, $b, $n, \FFI::addr($k)), "ask $type");
-        return new Ask($this, $k->cdata, $to);
+        return new Ask($this, $k->cdata);
     }
 
     /** ask() then run turns until it settles. @return array{type: ?string, value: mixed} */

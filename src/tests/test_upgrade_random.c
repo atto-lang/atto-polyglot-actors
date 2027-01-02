@@ -1,7 +1,8 @@
 /*
  * Random steps on four actors, checked against a simple model after each step.
  *
- * Checked: messages run in order, on a protocol that reads them; MIGRATE comes
+ * Checked: messages run in order, on a protocol that reads them and has the
+ * answers declared when they were sent; MIGRATE comes
  * neither before the last old message nor later than needed; every send returns
  * the right status; ATTO_IDLE never hides waiting mail.
  *
@@ -20,7 +21,7 @@ enum { TYPES = 5, ACTORS = 4, STEPS = 400, QUEUE = 4096, STAGED = 64 };
 enum { NONE, I64, F64, BYTES };   /* payload kinds, as in KIND */
 static const char *const KIND[] = {"", "i64", "f64", "bytes"};
 
-typedef struct { int recv[TYPES]; int fields, version; } proto_t;
+typedef struct { int recv[TYPES], answers[TYPES]; int fields, version; } proto_t;   /* answers: a bit per type */
 typedef struct { int type, kind; long serial; int to; } mail_t;
 typedef struct {
     atto_actor_id id;
@@ -51,8 +52,10 @@ static int sent_kind(int type) { return 1 + type % 3; }   /* the kind actors dec
 static const char *type_name(int type) { static char s[3] = "T0"; s[1] = (char)('0' + type); return s; }
 
 static void random_proto(proto_t *p, int version, int fields) {
-    for (int t = 0; t < TYPES; t++)
+    for (int t = 0; t < TYPES; t++) {
         p->recv[t] = !pick(4) ? NONE : pick(3) ? sent_kind(t) : 1 + pick(3);
+        p->answers[t] = p->recv[t] && !pick(3) ? 1 + pick(3) : 0;
+    }
     p->version = version;
     p->fields = fields;
 }
@@ -63,6 +66,11 @@ static atto_protocol *build(const proto_t *p) {
     for (int t = 0; t < TYPES; t++) {
         if (p->recv[t]) atto_protocol_receives(out, type_name(t), KIND[p->recv[t]]);
         atto_protocol_sends(out, type_name(t), KIND[sent_kind(t)]);
+    }
+    for (int t = 0; t < TYPES; t++) for (int i = 0; i < TYPES; i++) {
+        int answer = (i + p->version) % TYPES;   /* the order does not matter */
+        char request[3]; strcpy(request, type_name(t));
+        if (p->answers[t] >> answer & 1 && atto_protocol_answers(out, request, type_name(answer))) FAIL("answers");
     }
     atto_protocol_state(out, (uint32_t)p->version);
     for (int f = 0; f < p->fields; f++) {
@@ -79,7 +87,9 @@ static long decode(int kind, const uint8_t in[8]) {
     return kind == F64 ? (long)atto_decode_f64(in) : (long)atto_decode_i64(in);
 }
 
-static int is_old(const model_t *to, const mail_t *m) { return to->next.recv[m->type] != m->kind; }
+static int is_old(const model_t *to, const mail_t *m) {
+    return to->next.recv[m->type] != m->kind || to->next.answers[m->type] != to->now.answers[m->type];
+}
 
 /* Is there mail for actor i that only its current protocol reads? */
 static int old_queued(int i) {
@@ -108,7 +118,8 @@ static atto_status expected(const model_t *a, int type, int kind) {
     int now = a->now.recv[type] != NONE && (kind == NONE || a->now.recv[type] == kind);
     int next = a->upgrading && a->next.recv[type] != NONE && (kind == NONE || a->next.recv[type] == kind);
     if (!now) return next ? ATTO_E_MAILBOX_FULL : ATTO_E_PROTOCOL;
-    return a->upgrading && a->next.recv[type] != a->now.recv[type] ? ATTO_E_PROTOCOL : ATTO_OK;
+    int same = a->next.recv[type] == a->now.recv[type] && a->next.answers[type] == a->now.answers[type];
+    return a->upgrading && !same ? ATTO_E_PROTOCOL : ATTO_OK;
 }
 
 static void spawn(int i) {

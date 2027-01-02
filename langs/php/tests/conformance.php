@@ -123,6 +123,18 @@ check(array_column($rt->controls(), 1) === [Status::CONTROL_UPGRADED], 'no old m
 $rt->close();
 
 $rt = new Runtime();
+$proto = fn(string $kind, int $version) => (new Protocol())->receives('Get', 'unit')->sends('Value', $kind)
+    ->answers('Get', 'Value')->state($version);
+$a = $rt->spawn('a', $proto('i64', 1), fn(Turn $t) => $t->reply('Value', 5));
+$asked = $rt->ask($a, 'Get');
+$rt->upgrade($a, $proto('f64', 2), function (Turn $t): void { if (!$t->isMigration()) { $t->reply('Value', 2.5); } });
+expect(Status::PROTOCOL, fn() => $rt->ask($a, 'Get'), 'the answer of Get is changing');
+$rt->run();
+check($asked->poll() === ['type' => 'Value', 'value' => 5], 'the old handler answered what it was asked');
+check($rt->call($a, 'Get')['value'] === 2.5, 'the new handler answers after the switch');
+$rt->close();
+
+$rt = new Runtime();
 $j = $rt->abiJson($rt->spawn('counter', counterProto(), $counter));
 check(str_contains($j, '"substrate":"zend"') && str_contains($j, '"guest_language":"php"'), 'actor description');
 $rt->close();

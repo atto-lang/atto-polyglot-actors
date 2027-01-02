@@ -103,13 +103,14 @@ const codec = {
 const encode = (kind, v) => (kind ? codec[kind].enc(v) : Buffer.from(v || []));
 
 class Protocol {
-  constructor({ receives = {}, sends = {}, stateVersion = 1, fields = {}, onStart = null, onStop = false } = {}) {
+  constructor({ receives = {}, sends = {}, stateVersion = 1, fields = {}, onStart = null, onStop = false, answers = {} } = {}) {
     const [st, p] = native.protocolCreate();
     check(st, 'protocolCreate');
     this._p = p;
     this.receivesKinds = {}; this.sendsKinds = {}; this.fields = {};
     for (const [t, k] of Object.entries(receives)) this.receives(t, k);
     for (const [t, k] of Object.entries(sends)) this.sends(t, k);
+    for (const [r, types] of Object.entries(answers)) this.answers(r, ...[].concat(types));
     this.state(stateVersion);
     for (const [n, [k, off]] of Object.entries(fields)) this.field(n, k, off);
     this.startKind = null;
@@ -120,6 +121,12 @@ class Protocol {
   onStop() { check(native.protocolOnStop(this._p), 'onStop'); return this; }
   receives(type, kind) { check(native.protocolReceives(this._p, type, kind), `receives ${type}`); this.receivesKinds[type] = kind; return this; }
   sends(type, kind) { check(native.protocolSends(this._p, type, kind), `sends ${type}`); this.sendsKinds[type] = kind; return this; }
+  // Declares the possible answers of a request. A reply of another type is refused, and an upgrade
+  // that changes the answers lets the old handler finish the requests it was sent.
+  answers(request, ...types) {
+    for (const t of types) check(native.protocolAnswers(this._p, request, t), `answers ${request} -> ${t}`);
+    return this;
+  }
   state(v) { check(native.protocolState(this._p, v), 'state'); return this; }
   field(name, kind, off) { check(native.protocolField(this._p, name, kind, off), `field ${name}`); this.fields[name] = [kind, off]; return this; }
 }
@@ -255,13 +262,11 @@ class Runtime {
     return {
       id: k,
       poll: () => {
-        const [pst, outcome, rtype, payload] = native.askPoll(this._s, k);
+        const [pst, outcome, rtype, payload, kind] = native.askPoll(this._s, k);
         if (pst === S.ATTO_IDLE) return null;
         check(pst, 'askPoll');
         check(outcome, 'ask');
-        const proto = this._protocols.get(to);
-        const kind = (proto && proto.sendsKinds[rtype]) || 'bytes';
-        return { type: rtype, value: codec[kind].dec(payload) };
+        return { type: rtype, value: kind === null ? null : codec[kind].dec(payload) };
       },
       cancel: () => check(native.askCancel(this._s, k), 'askCancel'),
     };

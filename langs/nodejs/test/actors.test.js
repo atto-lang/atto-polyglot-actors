@@ -114,6 +114,19 @@ test('hot upgrade with rollback', () => {
   rt.close();
 });
 
+test('the old handler answers what it was asked', () => {
+  const rt = new Runtime();
+  const proto = (kind, stateVersion) => new Protocol({ receives: { Get: 'unit' }, sends: { Value: kind }, answers: { Get: 'Value' }, stateVersion });
+  const a = rt.spawn('a', proto('i64', 1), (t) => t.reply('Value', 5n));
+  const asked = rt.ask(a, 'Get');
+  rt.upgrade(a, proto('f64', 2), (t) => { if (!t.isMigration) t.reply('Value', 2.5); });
+  rejects(() => rt.ask(a, 'Get'), Status.ATTO_E_PROTOCOL); // its answer is changing
+  rt.run();
+  assert.deepStrictEqual(asked.poll(), { type: 'Value', value: 5n }); // i64, though the actor now sends f64
+  assert.deepStrictEqual(rt.call(a, 'Get'), { type: 'Value', value: 2.5 });
+  rt.close();
+});
+
 test('actor description', () => {
   const rt = new Runtime();
   const a = rt.spawn('counter', new Protocol(COUNTER), counter);
