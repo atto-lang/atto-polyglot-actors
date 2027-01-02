@@ -137,4 +137,6 @@ It builds the same actors with each and runs every pairing of running image and
 upgrade. `.github/workflows/native-images.yml` runs it with pinned commits of both
 compilers. If a change here needs a newer compiler, move its pin in the same pull
 request. Both compiler repositories run the script too, against a pinned commit
-of this one.
+of this one. Every night the same workflow tests the newest `main` of all three
+together. If only that run fails, suspect a compiler change: its summary lists the
+three commits.
