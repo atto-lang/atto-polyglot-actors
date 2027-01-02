@@ -275,6 +275,17 @@ func (p *Protocol) Sends(ty, kind string) error {
 	return p.entry(func(r *C.atto_protocol, t, k *C.char) C.atto_status { return C.atto_protocol_sends(r, t, k) }, ty, kind)
 }
 
+// Answers declares the possible answers of a request. A reply of another type is refused, and an
+// upgrade that changes the answers lets the old handler finish the requests it was sent.
+func (p *Protocol) Answers(request string, types ...string) error {
+	for _, t := range types {
+		if err := p.entry(func(r *C.atto_protocol, q, a *C.char) C.atto_status { return C.atto_protocol_answers(r, q, a) }, request, t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (p *Protocol) State(version uint32) error {
 	return check(C.atto_protocol_state(p.raw, C.uint32_t(version)), "state")
 }
@@ -576,10 +587,12 @@ type Ask struct {
 	ID uint64
 }
 
-// Reply is a settled ask's answer.
+// Reply is a settled ask's answer. Kind is the kind its payload was sent as; the actor may have
+// been upgraded since, so do not take the kind from its protocol.
 type Reply struct {
 	Type    string
 	Payload []byte
+	Kind    string
 }
 
 func (rt *Runtime) Ask(to ActorID, ty string, payload []byte) (*Ask, error) {
@@ -607,10 +620,11 @@ func (a *Ask) Poll() (*Reply, error) {
 		defer C.free(unsafe.Pointer(tb))
 		pb := (*C.uint8_t)(C.malloc(C.size_t(pl + 1)))
 		defer C.free(unsafe.Pointer(pb))
+		kind := C.GoString(C.atto_ask_kind(a.rt.s, C.atto_ask_id(a.ID)))
 		if err := check(C.atto_ask_poll(a.rt.s, C.atto_ask_id(a.ID), &outcome, tb, tl+1, &tl, pb, pl, &pl), "ask_poll"); err != nil {
 			return nil, err
 		}
-		return &Reply{C.GoStringN(tb, C.int(tl)), C.GoBytes(unsafe.Pointer(pb), C.int(pl))}, nil
+		return &Reply{C.GoStringN(tb, C.int(tl)), C.GoBytes(unsafe.Pointer(pb), C.int(pl)), kind}, nil
 	}
 	if err := check(st, "ask_poll"); err != nil {
 		return nil, err

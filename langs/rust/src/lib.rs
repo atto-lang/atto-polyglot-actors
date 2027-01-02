@@ -241,6 +241,13 @@ impl Protocol {
         Ok(self)
     }
 
+    /// Declares a possible answer of a request. A reply of another type is refused, and an upgrade
+    /// that changes the answers lets the old handler finish the requests it was sent.
+    pub fn answers(self, request: &str, answer: &str) -> Result<Self> {
+        check(unsafe { sys::atto_protocol_answers(self.raw, cstr(request)?.as_ptr(), cstr(answer)?.as_ptr()) }, request)?;
+        Ok(self)
+    }
+
     pub fn state(self, version: u32) -> Result<Self> {
         check(unsafe { sys::atto_protocol_state(self.raw, version) }, "state")?;
         Ok(self)
@@ -412,7 +419,6 @@ pub type Handler = Box<dyn FnMut(&mut Turn) -> std::result::Result<(), Box<dyn s
 #[derive(Debug, Clone, Copy)]
 pub struct Ask {
     pub id: u64,
-    actor: ActorId,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -519,7 +525,7 @@ impl Runtime {
         let b = v.encode();
         let mut k = 0;
         check(unsafe { sys::atto_ask(self.raw(), to, cstr(ty)?.as_ptr(), b.as_ptr(), b.len() as u32, &mut k) }, ty)?;
-        Ok(Ask { id: k, actor: to })
+        Ok(Ask { id: k })
     }
 
     /// `Ok(None)` while pending; `Ok(Some(reply))` once replied; `Err` with the outcome otherwise
@@ -533,13 +539,13 @@ impl Runtime {
         if st == status::BUFFER {
             let mut tb = vec![0u8; tl as usize + 1];
             let mut payload = vec![0u8; pl as usize];
+            // The actor may have been upgraded since. The name is a static string.
+            let kind = unsafe { sys::atto_ask_kind(self.raw(), ask.id) };
+            let kind = if kind.is_null() { "bytes" } else { unsafe { CStr::from_ptr(kind) }.to_str().unwrap_or("bytes") };
             check(unsafe { sys::atto_ask_poll(self.raw(), ask.id, &mut outcome, tb.as_mut_ptr().cast(), tl + 1, &mut tl,
                                               payload.as_mut_ptr(), pl, &mut pl) }, "ask_poll")?;
             tb.truncate(tl as usize);
             let ty = String::from_utf8(tb).unwrap_or_default();
-            let native = self.native_actors.contains(&ask.actor);
-            let kind = if native { Some("i64") } else { None };
-            let kind = kind.or_else(|| self.actors.get(&ask.actor).and_then(|s| s.protocol.sends.get(&ty)).map(String::as_str)).unwrap_or("bytes");
             let value = Value::decode(kind, &payload)?;
             return Ok(Some(Reply { ty, value }));
         }

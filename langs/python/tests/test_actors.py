@@ -153,6 +153,19 @@ class ActorTests(unittest.TestCase):
         self.assertEqual(atto.dec_f64(self.rt.recv()[2]), 3.5)  # behind it: new handler
         self.assertEqual([k for (_, k, _) in self.rt.controls()], [atto.CONTROL_UPGRADED])
 
+    def test_old_handler_answers_what_it_was_asked(self):
+        get = dict(receives={"Get": "unit"}, answers={"Get": "Value"})
+        a = self.rt.spawn("a", atto.Protocol(sends={"Value": "i64"}, **get), lambda t: t.reply("Value", 5))
+        asked = self.rt.ask(a, "Get", None)
+        self.rt.upgrade(a, atto.Protocol(sends={"Value": "f64"}, state_version=2, **get),
+                        lambda t: None if t.is_migration else t.reply("Value", 2.5))
+        with self.assertRaises(atto.AttoError) as e:
+            self.rt.ask(a, "Get", None)  # its answer is changing
+        self.assertEqual(e.exception.status, atto.ATTO_E_PROTOCOL)
+        self.rt.run()
+        self.assertEqual(asked.poll(), ("Value", 5))  # i64, though the actor now sends f64
+        self.assertEqual(self.rt.call(a, "Get", None), ("Value", 2.5))
+
     def test_actor_description(self):
         a = self.rt.spawn("counter", atto.Protocol(**COUNTER), counter)
         j = self.rt.abi_json(a)

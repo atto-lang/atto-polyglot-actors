@@ -125,6 +125,19 @@ using (var rt = new Runtime())
 
 using (var rt = new Runtime())
 {
+    Protocol Proto(string kind, uint version) =>
+        new Protocol().Receives("Get", "unit").Sends("Value", kind).Answers("Get", "Value").State(version);
+    var a = rt.Spawn("a", Proto("i64", 1), t => t.Reply("Value", 5L));
+    var asked = rt.Ask(a, "Get");
+    rt.Upgrade(a, Proto("f64", 2), t => { if (!t.IsMigration) t.Reply("Value", 2.5); });
+    Expect(Status.Protocol, () => rt.Ask(a, "Get"), "the answer of Get is changing");
+    rt.Run();
+    Check(asked.Poll()?.Value is 5L, "the old handler answered what it was asked");
+    Check(rt.Call(a, "Get").Value is 2.5, "the new handler answers after the switch");
+}
+
+using (var rt = new Runtime())
+{
     var j = rt.AbiJson(rt.Spawn("counter", CounterProto(), Counter, language: "fsharp"));
     Check(j.Contains("\"substrate\":\"clr\"") && j.Contains("\"guest_language\":\"fsharp\""), "actor description");
 }

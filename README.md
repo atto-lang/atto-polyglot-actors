@@ -72,6 +72,11 @@ them all. So the core is the only implementation of the contract:
   MIGRATE turn, and the new handler takes over. Meanwhile, a send that only one of the
   two protocols can read returns an error. If the MIGRATE turn fails, the heap is
   restored byte-for-byte, and the old handler and its mail stay.
+- **Declared answers**: a protocol can say which messages answer a request
+  (`answers`). Then the actor can reply to it with nothing else. If an upgrade changes
+  the answers, the old handler finishes the requests that it was sent, so a caller
+  never gets the new type for an old question. Without the declaration, the runtime
+  cannot see that change.
 - **Actor description**: `atto_actor_abi_json` describes a running actor as JSON
   (substrate, guest language, quota, protocol, state schema, lifecycle). Its format
   is `atto-actor-host-v1`. An `.attoabi` file is something else: a compiler writes

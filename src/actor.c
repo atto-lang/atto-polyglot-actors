@@ -265,8 +265,12 @@ typedef struct { char *name; int kind; uint32_t offset; } field_t;
 
 typedef struct { entry_t *v; uint32_t n, cap; } entries_t;
 
+typedef struct { uint32_t request, answer; } answer_t;   /* indexes into recv and send */
+
 struct atto_protocol {
     entries_t recv, send;
+    answer_t *answers;
+    uint32_t nanswers, capanswers;
     uint32_t schema_version;
     int has_start, start_kind, has_stop;
     field_t *fields;
@@ -313,6 +317,7 @@ void atto_protocol_destroy(atto_protocol *p) {
     if (!p) return;
     entries_free(&p->recv);
     entries_free(&p->send);
+    free(p->answers);
     for (uint32_t i = 0; i < p->nfields; i++) free(p->fields[i].name);
     free(p->fields);
     free(p);
@@ -333,6 +338,34 @@ atto_status atto_protocol_receives(atto_protocol *p, const char *type, const cha
 atto_status atto_protocol_sends(atto_protocol *p, const char *type, const char *kind) {
     if (!p) return ATTO_E_INVALID_ARG;
     return protocol_entry(&p->send, type, kind);
+}
+
+static int answers(const atto_protocol *p, const entry_t *request, const entry_t *answer) {
+    for (uint32_t i = 0; i < p->nanswers; i++)
+        if (&p->recv.v[p->answers[i].request] == request && &p->send.v[p->answers[i].answer] == answer) return 1;
+    return 0;
+}
+
+static uint32_t count_answers(const atto_protocol *p, const entry_t *request) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < p->nanswers; i++) n += &p->recv.v[p->answers[i].request] == request;
+    return n;
+}
+
+atto_status atto_protocol_answers(atto_protocol *p, const char *request, const char *answer) {
+    if (!p || !request || !answer) return ATTO_E_INVALID_ARG;
+    const entry_t *r = entries_find(&p->recv, request), *s = entries_find(&p->send, answer);
+    if (!r || !s || answers(p, r, s)) return ATTO_E_INVALID_ARG;
+    if (p->nanswers == p->capanswers) {
+        uint32_t nc = p->capanswers ? p->capanswers * 2 : 4;
+        answer_t *nv = (answer_t *)realloc(p->answers, nc * sizeof(answer_t));
+        if (!nv) return ATTO_E_NO_MEMORY;
+        p->answers = nv; p->capanswers = nc;
+    }
+    p->answers[p->nanswers].request = (uint32_t)(r - p->recv.v);
+    p->answers[p->nanswers].answer = (uint32_t)(s - p->send.v);
+    p->nanswers++;
+    return ATTO_OK;
 }
 
 atto_status atto_protocol_state(atto_protocol *p, uint32_t version) {
@@ -399,6 +432,9 @@ static atto_protocol *protocol_clone(const atto_protocol *src) {
         if (entries_add(&p->recv, src->recv.v[i].name, src->recv.v[i].kind) != ATTO_OK) goto fail;
     for (uint32_t i = 0; i < src->send.n; i++)
         if (entries_add(&p->send, src->send.v[i].name, src->send.v[i].kind) != ATTO_OK) goto fail;
+    for (uint32_t i = 0; i < src->nanswers; i++)
+        if (atto_protocol_answers(p, src->recv.v[src->answers[i].request].name,
+                                  src->send.v[src->answers[i].answer].name) != ATTO_OK) goto fail;
     for (uint32_t i = 0; i < src->nfields; i++)
         if (atto_protocol_field(p, src->fields[i].name, KIND_NAMES[src->fields[i].kind], src->fields[i].offset) != ATTO_OK)
             goto fail;
@@ -639,9 +675,20 @@ static void ticket_release(atto_system *sys, uint32_t idx) {
     push_u32(&sys->free_tickets, &sys->nfree_tickets, &sys->capfree_tickets, idx);
 }
 
-static int reads(const atto_protocol *p, const char *type, int kind) {
-    const entry_t *e = entries_find(&p->recv, type);
-    return e && e->kind == kind;
+/* Is this message the same one in the pending protocol: same payload kind, same
+ * answers? Otherwise it is old mail, and the current protocol handles it. */
+static int next_reads(const actor_t *a, const char *type, int kind) {
+    const atto_protocol *now = a->proto, *next = a->pending;
+    const entry_t *e = entries_find(&now->recv, type), *n = entries_find(&next->recv, type);
+    if (!n || n->kind != kind) return 0;
+    if (!e) return 1;
+    if (count_answers(now, e) != count_answers(next, n)) return 0;
+    for (uint32_t i = 0; i < now->nanswers; i++) {
+        if (&now->recv.v[now->answers[i].request] != e) continue;
+        const entry_t *was = &now->send.v[now->answers[i].answer], *is = entries_find(&next->send, was->name);
+        if (!is || is->kind != was->kind || !answers(next, n, is)) return 0;
+    }
+    return 1;
 }
 
 /* A staged message enters and leaves its target's `incoming` list in constant
@@ -657,7 +704,7 @@ static void incoming_add(actor_t *t, msg_t *m) {
 static void incoming_remove(atto_system *sys, msg_t *m) {
     if (!m->to_at) return;
     actor_t *t = sys->slots[(m->to >> 32) - 1];
-    if (t->pending && !reads(t->pending, m->type, m->kind)) t->old_staged--;
+    if (t->pending && !next_reads(t, m->type, m->kind)) t->old_staged--;
     *m->to_at = m->to_next;
     if (m->to_next) m->to_next->to_at = m->to_at;
     m->to_next = NULL; m->to_at = NULL;
@@ -869,11 +916,11 @@ atto_status atto_actor_upgrade(atto_system *sys, atto_actor_id id, const atto_pr
     uint32_t at = 0;
     for (const msg_t *m = a->mailbox.head; m; m = m->next) {
         at++;
-        if (!reads(a->pending, m->type, m->kind)) a->old_mail = at;
+        if (!next_reads(a, m->type, m->kind)) a->old_mail = at;
     }
     a->old_staged = 0;   /* a turn that has not ended may have sent old mail: its send returned ATTO_OK */
     for (const msg_t *m = a->incoming; m; m = m->to_next)
-        if (!reads(a->pending, m->type, m->kind)) a->old_staged++;
+        if (!next_reads(a, m->type, m->kind)) a->old_staged++;
 out:
     MUTEX_UNLOCK(&sys->mu);
     return st;
@@ -922,6 +969,25 @@ static void sb_entries(sbuf *b, const entries_t *e) {
     sb_put(b, "}");
 }
 
+static void sb_answers(sbuf *b, const atto_protocol *p) {
+    int first = 1;
+    sb_put(b, "{");
+    for (uint32_t r = 0; r < p->recv.n; r++) {
+        if (!count_answers(p, &p->recv.v[r])) continue;
+        if (!first) sb_put(b, ",");
+        first = 0;
+        sb_str(b, p->recv.v[r].name); sb_put(b, ":[");
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < p->nanswers; i++) {
+            if (p->answers[i].request != r) continue;
+            if (n++) sb_put(b, ",");
+            sb_str(b, p->send.v[p->answers[i].answer].name);
+        }
+        sb_put(b, "]");
+    }
+    sb_put(b, "}");
+}
+
 atto_status atto_actor_abi_json(atto_system *sys, atto_actor_id id, char *buf, uint32_t cap, uint32_t *len) {
     if (!sys || !len) return ATTO_E_INVALID_ARG;
     MUTEX_LOCK(&sys->mu);
@@ -930,7 +996,7 @@ atto_status atto_actor_abi_json(atto_system *sys, atto_actor_id id, char *buf, u
     actor_t *a = actor_lookup(sys, id, &st, 0);
     if (!a) goto out;
     sb_put(&b, "{\"format\":\"atto-actor-host-v1\",\"abi_version\":");
-    sb_str(&b, "1.0");
+    sb_str(&b, "1.1");
     sb_put(&b, ",\"profile\":\"language-host\",\"substrate\":"); sb_str(&b, sys->substrate);
     sb_put(&b, ",\"guest_language\":"); sb_str(&b, a->lang);
     sb_put(&b, ",\"actor\":"); sb_str(&b, a->name);
@@ -938,6 +1004,7 @@ atto_status atto_actor_abi_json(atto_system *sys, atto_actor_id id, char *buf, u
     sb_put(&b, "\",\"mailbox_capacity\":\""); sb_u64(&b, a->mailbox_capacity);
     sb_put(&b, "\"},\"receives\":"); sb_entries(&b, &a->proto->recv);
     sb_put(&b, ",\"sends\":"); sb_entries(&b, &a->proto->send);
+    sb_put(&b, ",\"answers\":"); sb_answers(&b, a->proto);
     sb_put(&b, ",\"lifecycle\":{\"start\":");
     if (a->proto->has_start) sb_str(&b, KIND_NAMES[a->proto->start_kind]); else sb_put(&b, "null");
     sb_put(&b, a->proto->has_stop ? ",\"stop\":true}" : ",\"stop\":false}");
@@ -975,7 +1042,7 @@ static const entry_t *admit(const actor_t *a, const char *type, int kind, atto_s
         *st = next && (kind == ANY_KIND || next->kind == kind) ? ATTO_E_MAILBOX_FULL : ATTO_E_PROTOCOL;
         return NULL;
     }
-    if (a->pending && (!next || next->kind != e->kind)) { *st = ATTO_E_PROTOCOL; return NULL; }
+    if (a->pending && !next_reads(a, type, e->kind)) { *st = ATTO_E_PROTOCOL; return NULL; }
     return e;
 }
 
@@ -1060,6 +1127,16 @@ atto_status atto_ask_poll(atto_system *sys, atto_ask_id ask, int32_t *outcome,
 out:
     MUTEX_UNLOCK(&sys->mu);
     return st;
+}
+
+const char *atto_ask_kind(atto_system *sys, atto_ask_id ask) {
+    if (!sys) return NULL;
+    MUTEX_LOCK(&sys->mu);
+    uint32_t idx;
+    const ask_t *k = ask_lookup(sys, ask, &idx);
+    const char *kind = k && k->reply ? KIND_NAMES[k->reply->kind] : NULL;
+    MUTEX_UNLOCK(&sys->mu);
+    return kind;
 }
 
 atto_status atto_ask_cancel(atto_system *sys, atto_ask_id ask) {
@@ -1232,6 +1309,11 @@ atto_status atto_turn_reply(atto_system *sys, atto_turn_id turn, const char *typ
     uint32_t slot;
     actor_t *a = turn_lookup(sys, turn, &slot);
     if (!a) { st = ATTO_E_NOT_IN_TURN; goto out; }
+    if (a->turn_kind == ATTO_TURN_MESSAGE) {   /* a declared request takes only its declared answers */
+        const entry_t *r = entries_find(&a->proto->recv, a->turn_msg->type);
+        const entry_t *s = entries_find(&a->proto->send, type);
+        if (r && count_answers(a->proto, r) && (!s || !answers(a->proto, r, s))) { st = ATTO_E_PROTOCOL; goto out; }
+    }
     if (!a->turn_msg->ask) {   /* not an ask: an ordinary send back to the sender */
         st = turn_send_locked(sys, a, slot, a->turn_msg->sender, type, payload, len);
         goto out;
@@ -1260,7 +1342,7 @@ static void publish(atto_system *sys, msg_t *m) {
     if (t && t->mailbox.count >= t->mailbox_capacity) { t = NULL; st = ATTO_E_MAILBOX_FULL; }
     if (!t) { control_push(sys, m->to, ATTO_CONTROL_DEAD_LETTER, st); msg_free(m); return; }
     q_push(&t->mailbox, m);
-    if (t->pending && !reads(t->pending, m->type, m->kind)) t->old_mail = t->mailbox.count;
+    if (t->pending && !next_reads(t, m->type, m->kind)) t->old_mail = t->mailbox.count;
 }
 
 atto_status atto_turn_end(atto_system *sys, atto_turn_id turn, atto_status outcome) {

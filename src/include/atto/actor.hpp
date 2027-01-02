@@ -165,6 +165,8 @@ public:
     Protocol &operator=(const Protocol &) = delete;
     Protocol &receives(const char *type, const char *kind) { check(atto_protocol_receives(p_, type, kind), type); return *this; }
     Protocol &sends(const char *type, const char *kind) { check(atto_protocol_sends(p_, type, kind), type); return *this; }
+    // Declares a possible answer of a request: see atto_protocol_answers.
+    Protocol &answers(const char *request, const char *answer) { check(atto_protocol_answers(p_, request, answer), request); return *this; }
     Protocol &state(std::uint32_t version) { check(atto_protocol_state(p_, version), "state"); return *this; }
     Protocol &field(const char *name, const char *kind, std::uint32_t offset) { check(atto_protocol_field(p_, name, kind, offset), name); return *this; }
     Protocol &on_start(const char *init_kind) { check(atto_protocol_on_start(p_, init_kind), "on_start"); return *this; }
@@ -225,7 +227,8 @@ private:
 
 using Handler = std::function<void(Turn &)>;
 
-struct Message { ActorId sender; std::string type; Bytes payload; };
+// kind is the payload kind of an ask's reply ("i64", ...), and empty for other mail.
+struct Message { ActorId sender; std::string type; Bytes payload; std::string kind{}; };
 struct Control { ActorId actor; std::int32_t kind; std::int32_t detail; };
 
 class Runtime {
@@ -274,6 +277,7 @@ public:
         if (st == ATTO_E_BUFFER) {
             std::vector<char> tb(tl + 1);
             out.payload.resize(pl);
+            if (const char *kind = atto_ask_kind(s_, k)) out.kind = kind;
             st = atto_ask_poll(s_, k, &outcome, tb.data(), tl + 1, &tl, out.payload.data(), pl, &pl);
             out.type.assign(tb.data(), tl);
         }
@@ -320,6 +324,7 @@ public:
     std::size_t run() { std::size_t n = 0; while (run_once()) n++; return n; }
 
     bool recv(Message &out) {
+        out.kind.clear();
         std::uint32_t tl = 0, pl = 0;
         atto_status st = atto_host_recv(s_, &out.sender, nullptr, 0, &tl, nullptr, 0, &pl);
         if (st == ATTO_IDLE) return false;

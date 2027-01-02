@@ -16,6 +16,7 @@ atto_status atto_protocol_create(atto_protocol **out);
 void atto_protocol_destroy(atto_protocol *proto);
 atto_status atto_protocol_receives(atto_protocol *proto, const char *type, const char *payload_kind);
 atto_status atto_protocol_sends(atto_protocol *proto, const char *type, const char *payload_kind);
+atto_status atto_protocol_answers(atto_protocol *proto, const char *request, const char *answer);
 atto_status atto_protocol_state(atto_protocol *proto, uint32_t schema_version);
 atto_status atto_protocol_field(atto_protocol *proto, const char *name, const char *kind, uint32_t offset);
 atto_status atto_protocol_on_start(atto_protocol *proto, const char *init_kind);
@@ -29,6 +30,7 @@ atto_status atto_actor_abi_json(atto_system *sys, atto_actor_id actor, char *buf
 atto_status atto_send(atto_system *sys, atto_actor_id to, const char *type, const uint8_t *payload, uint32_t len);
 atto_status atto_ask(atto_system *sys, atto_actor_id to, const char *type, const uint8_t *payload, uint32_t len, atto_ask_id *out);
 atto_status atto_ask_poll(atto_system *sys, atto_ask_id ask, int32_t *outcome, char *type_buf, uint32_t type_cap, uint32_t *type_len, uint8_t *payload_buf, uint32_t payload_cap, uint32_t *payload_len);
+const char *atto_ask_kind(atto_system *sys, atto_ask_id ask);
 atto_status atto_ask_cancel(atto_system *sys, atto_ask_id ask);
 atto_status atto_next_turn(atto_system *sys, atto_turn_id *out);
 atto_status atto_turn_info(atto_system *sys, atto_turn_id turn, atto_actor_id *actor, atto_actor_id *sender, int32_t *kind);

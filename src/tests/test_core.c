@@ -573,6 +573,105 @@ static void test_upgrade_waits_for_every_sender(void) {
     }
 }
 
+/* Get(unit), Put(i64); sends Value(kind), Gone(unit). `answers` is a list of
+ * "request answer" pairs that ends with NULL. */
+static atto_protocol *answering(const char *kind, const char *const *answers, int version) {
+    atto_protocol *p; atto_protocol_create(&p);
+    atto_protocol_receives(p, "Get", "unit");
+    atto_protocol_receives(p, "Put", "i64");
+    atto_protocol_sends(p, "Value", kind);
+    atto_protocol_sends(p, "Gone", "unit");
+    for (; answers[0]; answers += 2) EQ(atto_protocol_answers(p, answers[0], answers[1]), ATTO_OK);
+    atto_protocol_state(p, (uint32_t)version);
+    return p;
+}
+
+static void test_answers_are_declared(void) {
+    atto_protocol *p = answering("i64", (const char *const[]){"Get", "Value", "Get", "Gone", NULL}, 1);
+    EQ(atto_protocol_answers(p, "Get", "Value"), ATTO_E_INVALID_ARG);     /* duplicate */
+    EQ(atto_protocol_answers(p, "Nope", "Value"), ATTO_E_INVALID_ARG);
+    EQ(atto_protocol_answers(p, "Get", "Nope"), ATTO_E_INVALID_ARG);
+    EQ(atto_protocol_answers(p, "Value", "Get"), ATTO_E_INVALID_ARG);
+    EQ(atto_protocol_answers(p, "Get", NULL), ATTO_E_INVALID_ARG);
+    atto_protocol_sends(p, "Other", "i64");
+    atto_system *s = new_sys(1 << 20);
+    atto_actor_id a = spawn_one(s, p);
+    char json[1024], type[16]; uint32_t len;
+    EQ(atto_actor_abi_json(s, a, json, sizeof json, &len), ATTO_OK);
+    CHECK(strstr(json, "\"answers\":{\"Get\":[\"Value\",\"Gone\"]},\"lifecycle\"") != NULL);
+
+    uint8_t eight[8] = {0}; atto_turn_id t; atto_ask_id k;
+    EQ(atto_ask(s, a, "Get", NULL, 0, &k), ATTO_OK);
+    CHECK(atto_ask_kind(s, k) == NULL);                                   /* no reply yet */
+    CHECK(open_turn(s, &t, type) == ATTO_TURN_MESSAGE);
+    EQ(atto_turn_reply(s, t, "Other", eight, 8), ATTO_E_PROTOCOL);        /* sent by the actor, but no answer to Get */
+    EQ(atto_turn_reply(s, t, "Value", eight, 8), ATTO_OK);                /* the refused one did not count */
+    EQ(atto_turn_end(s, t, ATTO_OK), ATTO_OK);
+    CHECK(atto_ask_kind(s, k) && strcmp(atto_ask_kind(s, k), "i64") == 0);
+    int32_t outcome; uint32_t tl, pl;
+    EQ(atto_ask_poll(s, k, &outcome, type, sizeof type, &tl, eight, 8, &pl), ATTO_OK);
+    CHECK(atto_ask_kind(s, k) == NULL && atto_ask_kind(s, 0) == NULL && atto_ask_kind(NULL, k) == NULL);
+    /* The same rule for a request that was sent, not asked. Put declares no answer. */
+    EQ(atto_send(s, a, "Get", NULL, 0), ATTO_OK);
+    CHECK(open_turn(s, &t, type) == ATTO_TURN_MESSAGE);
+    EQ(atto_turn_reply(s, t, "Other", eight, 8), ATTO_E_PROTOCOL);
+    EQ(atto_turn_reply(s, t, "Gone", NULL, 0), ATTO_OK);
+    EQ(atto_turn_end(s, t, ATTO_OK), ATTO_OK);
+    send_i64(s, a, "Put", 1);
+    CHECK(open_turn(s, &t, type) == ATTO_TURN_MESSAGE);
+    EQ(atto_turn_reply(s, t, "Other", eight, 8), ATTO_OK);
+    EQ(atto_turn_end(s, t, ATTO_OK), ATTO_OK);
+    atto_system_destroy(s);
+}
+
+/* A request whose answers changed is old mail: the protocol that was asked answers it. */
+static void test_changed_answers_are_old_mail(void) {
+    static const char *const none[] = {NULL}, *const value[] = {"Get", "Value", NULL}, *const gone[] = {"Get", "Gone", NULL},
+        *const both[] = {"Get", "Value", "Get", "Gone", NULL}, *const swapped[] = {"Get", "Gone", "Get", "Value", NULL},
+        *const put[] = {"Get", "Value", "Put", "Value", NULL};
+    static const struct { const char *const *was, *const *is; const char *kind; int old; } cases[] = {
+        {value, value, "i64", 0}, {both, swapped, "i64", 0}, {value, put, "i64", 0}, {none, none, "i64", 0},
+        {value, value, "f64", 1}, {value, gone, "i64", 1}, {value, both, "i64", 1}, {both, value, "i64", 1},
+        {none, value, "i64", 1}, {value, none, "i64", 1}, {none, none, "f64", 0},   /* undeclared: nobody can tell */
+    };
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) for (int staged = 0; staged < 2; staged++) {
+        atto_system *s = new_sys(1 << 20);
+        atto_actor_id a = spawn_one(s, answering("i64", cases[c].was, 1));
+        atto_actor_id from = spawn_one(s, one_entry("Go", "unit", "Get", "unit", 1));
+        atto_turn_id t, sending = 0; atto_ask_id k = 0, refused; char type[16];
+        if (staged) {
+            EQ(atto_send(s, from, "Go", NULL, 0), ATTO_OK);
+            EQ(atto_next_turn(s, &sending), ATTO_OK);
+            EQ(atto_turn_send(s, sending, a, "Get", NULL, 0), ATTO_OK);
+        } else {
+            EQ(atto_ask(s, a, "Get", NULL, 0, &k), ATTO_OK);
+        }
+        atto_protocol *v2 = answering(cases[c].kind, cases[c].is, 2);
+        EQ(atto_actor_upgrade(s, a, v2), ATTO_OK);
+        atto_protocol_destroy(v2);
+        EQ(atto_ask(s, a, "Get", NULL, 0, &refused), cases[c].old ? ATTO_E_PROTOCOL : ATTO_OK);
+        if (staged) {
+            if (cases[c].old) EQ(atto_next_turn(s, &t), ATTO_IDLE);       /* the mail is not there yet */
+            EQ(atto_turn_end(s, sending, ATTO_OK), ATTO_OK);
+        }
+        if (cases[c].old) {
+            CHECK(open_turn(s, &t, type) == ATTO_TURN_MESSAGE && strcmp(type, "Get") == 0);
+            uint8_t v[8]; atto_encode_i64(5, v);
+            if (!staged) EQ(atto_turn_reply(s, t, "Value", v, 8), ATTO_OK);
+            EQ(atto_turn_end(s, t, ATTO_OK), ATTO_OK);
+        }
+        CHECK(open_turn(s, &t, type) == ATTO_TURN_MIGRATE);
+        EQ(atto_turn_end(s, t, ATTO_OK), ATTO_OK);
+        if (cases[c].old && !staged) {                                    /* polled after the switch */
+            int32_t outcome; uint32_t tl, pl; uint8_t v[8];
+            CHECK(atto_ask_kind(s, k) && strcmp(atto_ask_kind(s, k), "i64") == 0);
+            EQ(atto_ask_poll(s, k, &outcome, type, sizeof type, &tl, v, 8, &pl), ATTO_OK);
+            CHECK(outcome == ATTO_OK && atto_decode_i64(v) == 5);
+        }
+        atto_system_destroy(s);
+    }
+}
+
 static void test_abi_json_and_scalars(void) {
     atto_system *s = new_sys(1 << 20);
     atto_actor_id c = spawn_counter(s, 4096);
@@ -865,6 +964,8 @@ int main(void) {
     test_upgrade_dropped_for_budget();
     test_upgrade_refusal_looks_at_the_kind();
     test_upgrade_waits_for_every_sender();
+    test_answers_are_declared();
+    test_changed_answers_are_old_mail();
     test_abi_json_and_scalars();
     test_concurrent_pumps();
     test_value_codec();

@@ -30,9 +30,8 @@ public final class Runtime implements AutoCloseable {
     /** A one-shot reply ticket, settled exactly once by the core. */
     public final class Ask {
         public final long id;
-        private final long actor;
 
-        Ask(long id, long actor) { this.id = id; this.actor = actor; }
+        Ask(long id) { this.id = id; }
 
         /** null while pending; the reply once settled; throws AttoException on any other outcome. */
         public Reply poll() {
@@ -43,10 +42,9 @@ public final class Runtime implements AutoCloseable {
                 if (st == Status.BUFFER) {
                     int tn = tl.get(JAVA_INT, 0), pn = pl.get(JAVA_INT, 0);
                     MemorySegment tb = a.allocate(tn + 1), pb = a.allocate(Math.max(pn, 1));
+                    String kind = Native.askKind(sys, id); // the actor may have been upgraded since
                     Native.check(Native.call(Native.askPoll, sys, id, oc, tb, tn + 1, tl, pb, pn, pl), "ask_poll");
                     String type = tb.getString(0);
-                    Protocol p = protocols.get(actor);
-                    String kind = p == null ? "bytes" : p.sends.getOrDefault(type, "bytes");
                     return new Reply(type, Codec.decode(kind, pb.asSlice(0, pn).toArray(JAVA_BYTE)));
                 }
                 Native.check(st, "ask_poll");
@@ -64,7 +62,7 @@ public final class Runtime implements AutoCloseable {
         try (Arena a = Arena.ofConfined()) {
             MemorySegment k = a.allocate(JAVA_LONG);
             Native.check(Native.call(Native.ask, sys, to, a.allocateFrom(type), Native.bytes(a, b), b.length, k), "ask " + type);
-            return new Ask(k.get(JAVA_LONG, 0), to);
+            return new Ask(k.get(JAVA_LONG, 0));
         }
     }
 

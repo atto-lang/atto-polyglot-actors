@@ -161,6 +161,13 @@ public sealed class Protocol : IDisposable
 
     public Protocol Receives(string type, string kind) { AttoException.Check(Native.atto_protocol_receives(Ptr, type, kind), type); ReceivesKinds[type] = kind; return this; }
     public Protocol Sends(string type, string kind) { AttoException.Check(Native.atto_protocol_sends(Ptr, type, kind), type); SendsKinds[type] = kind; return this; }
+    /// <summary>Declares the possible answers of a request. A reply of another type is refused, and an upgrade
+    /// that changes the answers lets the old handler finish the requests it was sent.</summary>
+    public Protocol Answers(string request, params string[] types)
+    {
+        foreach (var t in types) AttoException.Check(Native.atto_protocol_answers(Ptr, request, t), $"answers {request} -> {t}");
+        return this;
+    }
     public Protocol State(uint version) { AttoException.Check(Native.atto_protocol_state(Ptr, version), "state"); return this; }
     public Protocol Field(string name, string kind, uint offset) { AttoException.Check(Native.atto_protocol_field(Ptr, name, kind, offset), name); Fields[name] = offset; return this; }
 
@@ -270,9 +277,8 @@ public readonly record struct Reply(string? Type, object? Value);
 public sealed unsafe class Ask
 {
     private readonly Runtime _rt;
-    private readonly ulong _actor;
     public ulong Id { get; }
-    internal Ask(Runtime rt, ulong id, ulong actor) { _rt = rt; Id = id; _actor = actor; }
+    internal Ask(Runtime rt, ulong id) { _rt = rt; Id = id; }
 
     /// <summary>null while pending; the reply once settled; throws AttoException on any other outcome.</summary>
     public Reply? Poll()
@@ -283,10 +289,10 @@ public sealed unsafe class Ask
         {
             var tb = new byte[tl + 1];
             var pb = new byte[pl];
+            var kind = Marshal.PtrToStringUTF8(Native.atto_ask_kind(_rt.Sys, Id)) ?? "bytes"; // the actor may have been upgraded since
             fixed (byte* tp = tb) fixed (byte* pp = pb)
                 AttoException.Check(Native.atto_ask_poll(_rt.Sys, Id, out outcome, tp, tl + 1, out tl, pp, pl, out pl), "ask_poll");
             var type = Encoding.UTF8.GetString(tb, 0, (int)tl);
-            var kind = _rt.TryProtocolOf(_actor)?.SendsKinds.GetValueOrDefault(type) ?? "bytes";
             return new Reply(type, Codec.Decode(kind, pb));
         }
         AttoException.Check(st, "ask_poll");
@@ -409,7 +415,7 @@ public sealed unsafe class Runtime : IDisposable
         var b = Codec.Encode(TryProtocolOf(to)?.ReceivesKinds.GetValueOrDefault(type), value);
         ulong k;
         fixed (byte* p = b) AttoException.Check(Native.atto_ask(Sys, to, type, b.Length == 0 ? null : p, (uint)b.Length, out k), "ask " + type);
-        return new Ask(this, k, to);
+        return new Ask(this, k);
     }
 
     /// <summary>Ask, then run turns on this thread until it settles.</summary>

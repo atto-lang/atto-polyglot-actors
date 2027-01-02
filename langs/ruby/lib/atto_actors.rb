@@ -52,6 +52,7 @@ module AttoActors
       atto_protocol_destroy: [[P], VOID],
       atto_protocol_receives: [[P, P, P], I32],
       atto_protocol_sends: [[P, P, P], I32],
+      atto_protocol_answers: [[P, P, P], I32],
       atto_protocol_state: [[P, U32], I32],
       atto_protocol_field: [[P, P, P, U32], I32],
       atto_actor_spawn: [[P, P, P, P, P, U32, U64, U32, P], I32],
@@ -60,6 +61,7 @@ module AttoActors
       atto_value_validate: [[P, U32], I32],
       atto_ask: [[P, U64, P, P, U32, P], I32],
       atto_ask_poll: [[P, U64, P, P, U32, P, P, U32, P], I32],
+      atto_ask_kind: [[P, U64], P],
       atto_ask_cancel: [[P, U64], I32],
       atto_turn_reply: [[P, U64, P, P, U32], I32],
       atto_actor_stop: [[P, U64], I32],
@@ -236,7 +238,7 @@ module AttoActors
   class Protocol
     attr_reader :ptr, :receives_kinds, :sends_kinds, :fields, :start_kind
 
-    def initialize(receives: {}, sends: {}, state_version: 1, fields: {}, on_start: nil, on_stop: false)
+    def initialize(receives: {}, sends: {}, state_version: 1, fields: {}, on_start: nil, on_stop: false, answers: {})
       c = Native.cell
       Native.check(Native.call(:atto_protocol_create, c), "protocol_create")
       @ptr = Fiddle::Pointer.new(Native.u64(c))
@@ -244,6 +246,7 @@ module AttoActors
       @receives_kinds, @sends_kinds, @fields = {}, {}, {}
       receives.each { |t, k| receive(t.to_s, k.to_s) }
       sends.each { |t, k| send_type(t.to_s, k.to_s) }
+      answers.each { |request, types| answer(request.to_s, *Array(types).map(&:to_s)) }
       Native.check(Native.call(:atto_protocol_state, @ptr, state_version), "state")
       fields.each { |n, (k, off)| field(n.to_s, k.to_s, off) }
       start(on_start.to_s) if on_start
@@ -276,6 +279,13 @@ module AttoActors
     def send_type(type, kind)
       Native.check(Native.call(:atto_protocol_sends, @ptr, type, kind), "sends #{type}")
       @sends_kinds[type] = kind
+      self
+    end
+
+    # Declares the possible answers of a request. A reply of another type is refused, and an
+    # upgrade that changes the answers lets the old handler finish the requests it was sent.
+    def answer(request, *types)
+      types.each { |t| Native.check(Native.call(:atto_protocol_answers, @ptr, request, t), "answers #{request} -> #{t}") }
       self
     end
 
@@ -415,8 +425,8 @@ module AttoActors
   class Ask
     attr_reader :id
 
-    def initialize(rt, id, actor)
-      @rt, @id, @actor = rt, id, actor
+    def initialize(rt, id)
+      @rt, @id = rt, id
     end
 
     # nil while pending; [type, value] once replied; raises AttoError otherwise.
@@ -427,10 +437,10 @@ module AttoActors
       return nil if st == S[:ATTO_IDLE]
       if st == S[:ATTO_E_BUFFER]
         tb, pb = Native.cell(Native.u32(tl) + 1), Native.cell([Native.u32(pl), 1].max)
+        kind = Native.call(:atto_ask_kind, s, @id) # the actor may have been upgraded since
+        kind = kind.null? ? "bytes" : kind.to_s
         Native.check(Native.call(:atto_ask_poll, s, @id, o, tb, Native.u32(tl) + 1, tl, pb, Native.u32(pl), pl), "ask_poll")
         type = tb[0, Native.u32(tl)]
-        proto = @rt.protocol_of(@actor)
-        kind = (proto && proto.sends_kinds[type]) || "bytes"
         return [type, AttoActors.decode(kind, pb[0, Native.u32(pl)])]
       end
       Native.check(st, "ask_poll")
@@ -574,7 +584,7 @@ module AttoActors
       d = Native.bytes(AttoActors.encode(p && p.receives_kinds[type], value))
       c = Native.cell
       Native.check(Native.call(:atto_ask, @sys, to, type, d, d ? d.bytesize : 0, c), "ask #{type}")
-      Ask.new(self, Native.u64(c), to)
+      Ask.new(self, Native.u64(c))
     end
 
     # ask, then run turns on this thread until it settles. Returns [type, value];
