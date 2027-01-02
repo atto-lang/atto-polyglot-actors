@@ -9,7 +9,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 static int failures = 0, checks = 0;
 #define CHECK(cond) do { checks++; if (!(cond)) { failures++; \
@@ -484,7 +483,10 @@ static void upgrade_to_v2(atto_system *s, atto_actor_id c) {
     atto_protocol_destroy(v2);
 }
 
-static void nap_ms(long ms) { struct timespec t = {0, ms * 1000000}; nanosleep(&t, NULL); }
+/* The build gives the core this clock (NOW_MS), so a slow machine cannot use up a limit. */
+static uint64_t test_clock = 1;
+uint64_t test_now_ms(void) { return test_clock; }
+static void nap_ms(uint64_t ms) { test_clock += ms; }
 
 /* Chapter 27 rule 12: a wait that is too long ends, and the old protocol keeps all mail. */
 static void test_upgrade_limit(void) {
