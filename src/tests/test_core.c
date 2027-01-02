@@ -604,25 +604,30 @@ static void test_reply_sees_the_upgrade_limit(void) {
     atto_system_destroy(s);
 }
 
-/* Two limits: the later one must survive the earlier one, and a dead actor has none. */
+/* A limit that is over ends only its own upgrade, and a dead actor has none. The order
+ * holds however slow the machine is: notices of one sweep come in the order of the slots. */
 static void test_upgrade_limits_of_several_actors(void) {
     atto_system *s = new_sys(1 << 20);
-    atto_actor_id c[3];
-    for (int i = 0; i < 3; i++) {
+    atto_actor_id c[4];
+    for (int i = 0; i < 4; i++) {
         c[i] = spawn_counter(s, 4096);
         send_i64(s, c[i], "Inc", 1);
         upgrade_to_v2(s, c[i]);
     }
-    EQ(atto_actor_upgrade_limit(s, c[0], 40), ATTO_OK);
-    EQ(atto_actor_upgrade_limit(s, c[1], 1), ATTO_OK);
-    EQ(atto_actor_upgrade_limit(s, c[2], 1), ATTO_OK);
-    EQ(atto_actor_stop(s, c[2]), ATTO_OK);
+    /* First, because count_controls takes every notice there is. */
+    EQ(atto_actor_upgrade_limit(s, c[3], 1), ATTO_OK);
+    EQ(atto_actor_stop(s, c[3]), ATTO_OK);
     CHECK(count_controls(s, ATTO_CONTROL_STOPPED) == 1);
+    EQ(atto_actor_upgrade_limit(s, c[2], 600000), ATTO_OK);
+    EQ(atto_actor_upgrade_limit(s, c[0], 1), ATTO_OK);
+    EQ(atto_actor_upgrade_limit(s, c[1], 40), ATTO_OK);
     nap_ms(3);
-    timed_out(s, c[1]);
-    nap_ms(50);
     timed_out(s, c[0]);
+    nap_ms(50);
+    timed_out(s, c[1]);
     CHECK(count_controls(s, ATTO_CONTROL_ROLLED_BACK) == 0);
+    EQ(atto_actor_upgrade_limit(s, c[2], 0), ATTO_OK);                    /* this one still waited */
+    timed_out(s, c[2]);
     atto_system_destroy(s);
 }
 
