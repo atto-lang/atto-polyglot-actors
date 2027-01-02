@@ -14,7 +14,8 @@ module AttoActors
     -3 => :ATTO_E_NO_SUCH_ACTOR, -4 => :ATTO_E_STALE, -5 => :ATTO_E_NOT_IN_TURN,
     -6 => :ATTO_E_PROTOCOL, -7 => :ATTO_E_PAYLOAD, -8 => :ATTO_E_BUDGET, -9 => :ATTO_E_ADMISSION,
     -10 => :ATTO_E_BOUNDS, -11 => :ATTO_E_MAILBOX_FULL, -12 => :ATTO_E_BUFFER, -13 => :ATTO_E_TICKET,
-    -14 => :ATTO_E_STATE, -15 => :ATTO_E_GUEST_FAULT, -16 => :ATTO_E_NO_MEMORY, -17 => :ATTO_E_NO_REPLY
+    -14 => :ATTO_E_STATE, -15 => :ATTO_E_GUEST_FAULT, -16 => :ATTO_E_NO_MEMORY, -17 => :ATTO_E_NO_REPLY,
+    -18 => :ATTO_E_TIMEOUT
   }.freeze
   S = STATUS.invert.freeze
   HOST = 0
@@ -67,6 +68,7 @@ module AttoActors
       atto_actor_stop: [[P, U64], I32],
       atto_actor_state: [[P, U64, P], I32],
       atto_actor_upgrade: [[P, U64, P], I32],
+      atto_actor_upgrade_limit: [[P, U64, I64], I32],
       atto_actor_abi_json: [[P, U64, P, U32, P], I32],
       atto_send: [[P, U64, P, P, U32], I32],
       atto_next_turn: [[P, P], I32],
@@ -565,6 +567,13 @@ module AttoActors
         Native.check(Native.call(:atto_actor_upgrade, @sys, actor, protocol.ptr), "upgrade")
         @pending[actor] = [handler, protocol]
       end
+    end
+
+    # Roll a waiting upgrade back if its MIGRATE turn has not started in wait_ms from now, or at
+    # once for 0. The old handler keeps all mail, and controls reports rolled_back with
+    # ATTO_E_TIMEOUT. Raises ATTO_E_STATE if no upgrade waits.
+    def upgrade_limit(actor, wait_ms)
+      Native.check(Native.call(:atto_actor_upgrade_limit, @sys, actor, wait_ms), "upgrade_limit")
     end
 
     def begin_migration(actor) # :nodoc:

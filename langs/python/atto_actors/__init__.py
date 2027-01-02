@@ -21,6 +21,7 @@ STATUS = {
     -6: "ATTO_E_PROTOCOL", -7: "ATTO_E_PAYLOAD", -8: "ATTO_E_BUDGET", -9: "ATTO_E_ADMISSION",
     -10: "ATTO_E_BOUNDS", -11: "ATTO_E_MAILBOX_FULL", -12: "ATTO_E_BUFFER", -13: "ATTO_E_TICKET",
     -14: "ATTO_E_STATE", -15: "ATTO_E_GUEST_FAULT", -16: "ATTO_E_NO_MEMORY", -17: "ATTO_E_NO_REPLY",
+    -18: "ATTO_E_TIMEOUT",
 }
 globals().update({name: code for code, name in STATUS.items()})
 
@@ -81,6 +82,7 @@ _turn_reply = _fn("atto_turn_reply", i32, _sys, u64, _cs, u8p, u32)
 _actor_stop = _fn("atto_actor_stop", i32, _sys, u64)
 _actor_state = _fn("atto_actor_state", i32, _sys, u64, C.POINTER(i32))
 _actor_upgrade = _fn("atto_actor_upgrade", i32, _sys, u64, _proto)
+_actor_upgrade_limit = _fn("atto_actor_upgrade_limit", i32, _sys, u64, i64)
 _actor_abi_json = _fn("atto_actor_abi_json", i32, _sys, u64, C.c_char_p, u32, C.POINTER(u32))
 _send = _fn("atto_send", i32, _sys, u64, _cs, u8p, u32)
 _next_turn = _fn("atto_next_turn", i32, _sys, C.POINTER(u64))
@@ -595,6 +597,12 @@ class Runtime:
         with self._upgrading:
             _check(_actor_upgrade(self._s, actor, protocol._p), "upgrade")
             self._pending[actor] = (handler, protocol)
+
+    def upgrade_limit(self, actor, wait_ms):
+        """Roll a waiting upgrade back if its MIGRATE turn has not started in wait_ms from now, or at
+        once for 0. The old handler keeps all mail, and controls() reports CONTROL_ROLLED_BACK with
+        ATTO_E_TIMEOUT. Raises ATTO_E_STATE if no upgrade waits."""
+        _check(_actor_upgrade_limit(self._s, actor, wait_ms), "upgrade_limit")
 
     def _begin_migration(self, actor):
         with self._upgrading:

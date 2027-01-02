@@ -549,14 +549,19 @@ static int copy_names(char *to[MAX_FIELDS], const char *const *from, uint64_t co
     for (uint64_t i = 0; i < count; ++i) if (from[i] && !(to[i] = copy(from[i]))) return 0;
     return 1;
 }
-static void actor_free(actor *a) {
-    atto_native_image_release(a->image);
+static void drop_pending(actor *a) {
     atto_native_image_release(a->pending);
+    a->pending = NULL;
+    free(a->new_reply);
+    a->new_reply = NULL;
+    free_names(a->new_names);
+}
+static void actor_free(actor *a) {
+    drop_pending(a);
+    atto_native_image_release(a->image);
     free(a->message_type);
     free(a->reply_type);
-    free(a->new_reply);
     free_names(a->names);
-    free_names(a->new_names);
     free(a);
 }
 
@@ -653,6 +658,18 @@ atto_status atto_native_spawn(atto_native_host *h, atto_native_image *image, con
     return st;
 }
 
+/* The core ends an upgrade without a MIGRATE turn if atto_actor_upgrade_limit gives
+ * it up. Ask the core whether one still waits: it refuses this version, which is
+ * never newer, with ATTO_E_STATE only while another upgrade is there. */
+static atto_status still_pending(atto_native_host *h, atto_actor_id id, int *pending) {
+    atto_protocol *p;
+    atto_status st = atto_protocol_create(&p);
+    if (st != ATTO_OK) return st;
+    *pending = atto_actor_upgrade(h->sys, id, p) == ATTO_E_STATE;
+    atto_protocol_destroy(p);
+    return ATTO_OK;
+}
+
 atto_status atto_native_publish(atto_native_host *h, atto_actor_id id, atto_native_image *next) {
     if (!h || !next) return ATTO_E_INVALID_ARG;
     pthread_mutex_lock(&h->mu);
@@ -662,7 +679,12 @@ atto_status atto_native_publish(atto_native_host *h, atto_actor_id id, atto_nati
     if (a && (st != ATTO_OK || state != ATTO_ACTOR_RUNNING)) { forget(h, id); st = ATTO_E_STALE; }
     if (st != ATTO_OK) goto out;
     const descriptor *from = &a->image->abi, *to = &next->abi;
-    if (a->pending) { st = ATTO_E_STATE; goto out; }
+    if (a->pending) {
+        int waits;
+        if ((st = still_pending(h, id, &waits)) != ATTO_OK) goto out;
+        if (waits) { st = ATTO_E_STATE; goto out; }
+        drop_pending(a);
+    }
     if (from->protocol != to->protocol || from->control != to->control) { st = ATTO_E_PROTOCOL; goto out; }
     /* An actor without a reply type gets one with the first code that replies.
      * That changes its protocol, so it takes a MIGRATE turn. */
@@ -688,15 +710,15 @@ atto_status atto_native_publish(atto_native_host *h, atto_actor_id id, atto_nati
     if (st == ATTO_OK) st = atto_actor_upgrade(h->sys, id, p);
     atto_protocol_destroy(p);
     if (st == ATTO_OK) { a->version++; a->pending = retain(next); }
-    else { free(a->new_reply); a->new_reply = NULL; free_names(a->new_names); }
+    else drop_pending(a);
 out:
     pthread_mutex_unlock(&h->mu);
     return st;
 }
 
-/* The core drops a pending upgrade whose new fields no longer fit, without a
- * MIGRATE turn. Fields always fit here: publish refuses more than MAX_FIELDS
- * and atto_actor_upgrade checks the budget, and native actors hold no tickets. */
+/* The core also drops a pending upgrade whose new fields no longer fit. They
+ * always fit here: publish refuses more than MAX_FIELDS, atto_actor_upgrade
+ * checks the budget, and native actors hold no tickets. */
 
 static int run_image(turn_state *t, int64_t message, int64_t *sent) {
     running = t;
@@ -754,11 +776,7 @@ atto_status atto_native_run_turn(atto_native_host *h, atto_turn_id turn) {
             memcpy(a->names, a->new_names, sizeof a->names);
             memset(a->new_names, 0, sizeof a->new_names);
         }
-        atto_native_image_release(a->pending);
-        a->pending = NULL;
-        free(a->new_reply);
-        a->new_reply = NULL;
-        free_names(a->new_names);
+        drop_pending(a);
     } else if (!ok) {
         forget(h, id);
     }

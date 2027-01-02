@@ -53,6 +53,7 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial int atto_actor_stop(IntPtr sys, ulong actor);
     [LibraryImport(Lib)] internal static partial int atto_actor_state(IntPtr sys, ulong actor, out int state);
     [LibraryImport(Lib)] internal static partial int atto_actor_upgrade(IntPtr sys, ulong actor, IntPtr p);
+    [LibraryImport(Lib)] internal static partial int atto_actor_upgrade_limit(IntPtr sys, ulong actor, long waitMs);
     [LibraryImport(Lib)] internal static partial int atto_actor_abi_json(IntPtr sys, ulong actor, byte* buf, uint cap, out uint len);
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)] internal static partial int atto_send(IntPtr sys, ulong to, string type, byte* payload, uint len);
     [LibraryImport(Lib)] internal static partial int atto_next_turn(IntPtr sys, out ulong turn);

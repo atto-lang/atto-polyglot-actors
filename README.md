@@ -72,6 +72,9 @@ them all. So the core is the only implementation of the contract:
   MIGRATE turn, and the new handler takes over. Meanwhile, a send that only one of the
   two protocols can read returns an error. If the MIGRATE turn fails, the heap is
   restored byte-for-byte, and the old handler and its mail stay.
+- **Time limit for an upgrade**: `upgrade_limit` says how long an upgrade may wait for
+  its MIGRATE turn. Then it is rolled back: the old handler stays, no mail is lost, and
+  `controls` reports `ATTO_E_TIMEOUT`. A limit of 0 gives the upgrade up at once.
 - **Declared answers**: a protocol can say which messages answer a request
   (`answers`). Then the actor can reply to it with nothing else. If an upgrade changes
   the answers, the old handler finishes the requests that it was sent, so a caller
@@ -131,7 +134,7 @@ with atto.Runtime() as rt:
 ```
 
 The same actor looks the same in every binding: `spawn(name, protocol, handler)`,
-`send`, `run`, `recv`, `controls`, `upgrade`, and inside a handler `type`,
+`send`, `run`, `recv`, `controls`, `upgrade`, `upgrade_limit`, and inside a handler `type`,
 `value`, `reply`/`send`, `get_*`/`set_*` on declared fields, and `ticket`.
 
 ## Status
@@ -145,7 +148,7 @@ live. See [docs/NATIVE_IMAGES.md](docs/NATIVE_IMAGES.md).
 Each binding runs the same conformance scenario: round trip, heap isolation at
 the same offset, neutral-type negatives, guest fault containment with refund,
 admission denial, a wake ticket from another thread/goroutine/process, hot
-upgrade with rollback, the actor description, PR #1's echo actor over `call()`
+upgrade with rollback and with a time limit, the actor description, PR #1's echo actor over `call()`
 with nested structured values (plus no-reply and malformed-value negatives),
 and START/STOP lifecycle turns.
 

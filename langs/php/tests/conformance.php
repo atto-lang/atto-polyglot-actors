@@ -123,6 +123,26 @@ check(array_column($rt->controls(), 1) === [Status::CONTROL_UPGRADED], 'no old m
 $rt->close();
 
 $rt = new Runtime();
+$a = $rt->spawn('a', counterProto(), $counter);
+$v2 = (new Protocol())->receives('Get', 'unit')->sends('Value', 'f64')->state(2);
+$ran = [];
+$rt->send($a, 'Inc', 5);
+$rt->upgrade($a, $v2, function (Turn $t) use (&$ran): void { $ran[] = 'given up'; });
+$rt->upgradeLimit($a, 60000);
+expect(Status::PROTOCOL, fn() => $rt->send($a, 'Inc', 1), 'the upgrade still waits');
+$rt->upgradeLimit($a, 0);
+check($rt->controls() === [[$a, Status::CONTROL_ROLLED_BACK, Status::TIMEOUT]], 'given up');
+expect(Status::STATE, fn() => $rt->upgradeLimit($a, 0), 'no upgrade waits');
+$rt->send($a, 'Inc', 2);
+$rt->send($a, 'Get');
+$rt->run();
+check(Codec::decode('i64', $rt->recv()['payload']) === 7, 'no mail was lost');
+$rt->upgrade($a, $v2, function (Turn $t) use (&$ran): void { $ran[] = 'next'; });
+$rt->run();
+check($ran === ['next'], 'only the next upgrade ran');
+$rt->close();
+
+$rt = new Runtime();
 $proto = fn(string $kind, int $version) => (new Protocol())->receives('Get', 'unit')->sends('Value', $kind)
     ->answers('Get', 'Value')->state($version);
 $a = $rt->spawn('a', $proto('i64', 1), fn(Turn $t) => $t->reply('Value', 5));

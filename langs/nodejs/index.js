@@ -15,6 +15,7 @@ const STATUS = {
   [-6]: 'ATTO_E_PROTOCOL', [-7]: 'ATTO_E_PAYLOAD', [-8]: 'ATTO_E_BUDGET', [-9]: 'ATTO_E_ADMISSION',
   [-10]: 'ATTO_E_BOUNDS', [-11]: 'ATTO_E_MAILBOX_FULL', [-12]: 'ATTO_E_BUFFER', [-13]: 'ATTO_E_TICKET',
   [-14]: 'ATTO_E_STATE', [-15]: 'ATTO_E_GUEST_FAULT', [-16]: 'ATTO_E_NO_MEMORY', [-17]: 'ATTO_E_NO_REPLY',
+  [-18]: 'ATTO_E_TIMEOUT',
 };
 const S = Object.fromEntries(Object.entries(STATUS).map(([k, v]) => [v, Number(k)]));
 const HOST = 0n;
@@ -242,6 +243,10 @@ class Runtime {
     check(native.actorUpgrade(this._s, actor, protocol._p), 'upgrade');
     this._pending.set(actor, [handler, protocol]);
   }
+  // Roll a waiting upgrade back if its MIGRATE turn has not started in waitMs from now, or at once
+  // for 0. The old handler keeps all mail, and controls() reports ROLLED_BACK with ATTO_E_TIMEOUT.
+  // Throws ATTO_E_STATE if no upgrade waits.
+  upgradeLimit(actor, waitMs) { check(native.actorUpgradeLimit(this._s, actor, BigInt(waitMs)), 'upgradeLimit'); }
   _beginMigration(actor) {
     const next = this._pending.get(actor);
     if (!next) return;

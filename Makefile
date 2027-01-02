@@ -91,7 +91,7 @@ test-asan: $(IMAGES)/.built
 	  -Isrc/include src/tests/test_core.c src/actor.c -o $(BUILD)/test_core_asan -lpthread
 	$(BUILD)/test_core_asan
 	for slots in 4096u 4u; do \
-	  $(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -DREUSE_THRESHOLD=$$slots \
+	  $(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -DREUSE_THRESHOLD=$$slots -DNOW_MS=test_now_ms \
 	    -Isrc/include src/tests/test_upgrade_random.c src/actor.c -o $(BUILD)/test_upgrade_random_$$slots -lpthread && \
 	  $(BUILD)/test_upgrade_random_$$slots 0 1000 || exit 1; done
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \

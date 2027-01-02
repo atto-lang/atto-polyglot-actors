@@ -51,6 +51,7 @@ final class Native {
     static final MethodHandle actorStop = fn("atto_actor_stop", JAVA_INT, P, JAVA_LONG);
     static final MethodHandle actorState = fn("atto_actor_state", JAVA_INT, P, JAVA_LONG, P);
     static final MethodHandle actorUpgrade = fn("atto_actor_upgrade", JAVA_INT, P, JAVA_LONG, P);
+    static final MethodHandle actorUpgradeLimit = fn("atto_actor_upgrade_limit", JAVA_INT, P, JAVA_LONG, JAVA_LONG);
     static final MethodHandle actorAbiJson = fn("atto_actor_abi_json", JAVA_INT, P, JAVA_LONG, P, JAVA_INT, P);
     static final MethodHandle send = fn("atto_send", JAVA_INT, P, JAVA_LONG, P, P, JAVA_INT);
     static final MethodHandle nextTurn = fn("atto_next_turn", JAVA_INT, P, P);

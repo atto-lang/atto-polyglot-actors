@@ -136,6 +136,15 @@ public final class Runtime implements AutoCloseable {
         }
     }
 
+    /**
+     * Roll a waiting upgrade back if its MIGRATE turn has not started in waitMs from now, or at once
+     * for 0. The old handler keeps all mail, and controls() reports CONTROL_ROLLED_BACK with TIMEOUT.
+     * Throws STATE if no upgrade waits.
+     */
+    public void upgradeLimit(long actor, long waitMs) {
+        Native.check(Native.call(Native.actorUpgradeLimit, sys, actor, waitMs), "upgradeLimit");
+    }
+
     void beginMigration(long actor) {
         Object[] next;
         synchronized (pending) { next = pending.remove(actor); }

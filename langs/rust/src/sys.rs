@@ -42,6 +42,7 @@ extern "C" {
     pub fn atto_actor_stop(sys: *mut atto_system, actor: u64) -> atto_status;
     pub fn atto_actor_state(sys: *mut atto_system, actor: u64, out: *mut i32) -> atto_status;
     pub fn atto_actor_upgrade(sys: *mut atto_system, actor: u64, next: *const atto_protocol) -> atto_status;
+    pub fn atto_actor_upgrade_limit(sys: *mut atto_system, actor: u64, wait_ms: i64) -> atto_status;
     pub fn atto_actor_abi_json(sys: *mut atto_system, actor: u64, buf: *mut c_char, cap: u32, len: *mut u32) -> atto_status;
     pub fn atto_send(sys: *mut atto_system, to: u64, ty: *const c_char, payload: *const u8, len: u32) -> atto_status;
     pub fn atto_next_turn(sys: *mut atto_system, out: *mut u64) -> atto_status;

@@ -111,6 +111,7 @@ schedulers, so a slow actor does not block the BEAM's normal ones.
 | new code, the first that replies | one MIGRATE turn adds the reply; with the same state schema, all values stay |
 | new code, new state schema | one MIGRATE turn: written blocks first, then fields carried by name |
 | failed migration | old state and code stay, with a `ROLLED_BACK` notice |
+| a migration that waits longer than `atto_actor_upgrade_limit` allows | the same, and `publish` may be called again |
 
 An image returns 0 both for "sent 0" and "sent nothing". If neither the image
 nor an `.attoabi` file says which, and there is no `reply_type`, an ask settles

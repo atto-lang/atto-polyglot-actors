@@ -122,7 +122,7 @@ ATTO_API atto_status atto_native_spawn(atto_native_host *host, atto_native_image
  * image wins, then a `downgrade to` block in the old one, then the derived
  * rule: carry fields with the same name, and start new ones from their
  * constant. If the conversion fails, the actor keeps its old state and code
- * (ATTO_CONTROL_ROLLED_BACK).
+ * (ATTO_CONTROL_ROLLED_BACK). atto_actor_upgrade_limit limits the wait for that turn.
  *
  * The actor keeps the message and reply names it was spawned with. If the next
  * image, or its .attoabi, says that it does not reply, later asks settle as

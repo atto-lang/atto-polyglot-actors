@@ -50,7 +50,7 @@ extern "C" {
 #endif
 
 #define ATTO_ABI_MAJOR 1u
-#define ATTO_ABI_MINOR 1u
+#define ATTO_ABI_MINOR 2u
 
 /* ---------------------------------------------------------------- status */
 
@@ -75,6 +75,7 @@ typedef int32_t atto_status;
 #define ATTO_E_GUEST_FAULT   -15   /* reported by a binding when guest code threw        */
 #define ATTO_E_NO_MEMORY     -16
 #define ATTO_E_NO_REPLY      -17   /* an ask's turn ended OK without atto_turn_reply  */
+#define ATTO_E_TIMEOUT       -18   /* an upgrade waited longer than its limit           */
 
 /* Static string, never NULL. */
 ATTO_API const char *atto_status_name(atto_status status);
@@ -110,7 +111,8 @@ typedef uint64_t atto_ask_id;
 #define ATTO_CONTROL_STOPPED       2
 #define ATTO_CONTROL_DEAD_LETTER   3  /* detail = reason status (MAILBOX_FULL, PROTOCOL, STALE) */
 #define ATTO_CONTROL_UPGRADED      4  /* detail = new schema version                     */
-#define ATTO_CONTROL_ROLLED_BACK   5  /* detail = outcome status of the migrate turn     */
+#define ATTO_CONTROL_ROLLED_BACK   5  /* detail = outcome status of the migrate turn, or BUDGET
+                                       * or TIMEOUT if it never started                  */
 
 /* Fixed budget charge for each outstanding wake ticket (§2 rule 2). */
 #define ATTO_TICKET_CHARGE_BYTES 64u
@@ -232,8 +234,22 @@ ATTO_API atto_status atto_actor_state(atto_system *sys, atto_actor_id actor, int
  * protocol cannot read returns ATTO_E_PROTOCOL, and the ticket stays live.
  * Ending that turn with ATTO_OK commits the new protocol; any other outcome
  * restores the heap byte-for-byte and keeps the old protocol and all mail.
+ * The wait has no time limit unless atto_actor_upgrade_limit sets one.
  */
 ATTO_API atto_status atto_actor_upgrade(atto_system *sys, atto_actor_id actor, const atto_protocol *next);
+/*
+ * Gives a waiting upgrade wait_ms milliseconds from now. If its MIGRATE turn has
+ * not started by then, the upgrade is rolled back (chapter 27 rule 12): the
+ * current protocol stays, no mail is lost, sends are accepted as before the
+ * upgrade, and CONTROL_ROLLED_BACK reports ATTO_E_TIMEOUT. A new upgrade may follow.
+ *  - 0 or less gives the upgrade up before this call returns.
+ *  - Another call replaces the limit.
+ *  - ATTO_E_STATE: no upgrade waits. It may have ended, or its MIGRATE turn runs.
+ * The core has no timer. It looks at the clock in atto_next_turn, in
+ * atto_next_control, in an upgrade call, and in every send, ask, reply and wake.
+ * The limit never interrupts a turn: one that runs goes on with its protocol.
+ */
+ATTO_API atto_status atto_actor_upgrade_limit(atto_system *sys, atto_actor_id actor, int64_t wait_ms);
 /*
  * Describes a running actor as JSON, format "atto-actor-host-v1": substrate,
  * guest language, quota, protocol and state schema. This is not the .attoabi file

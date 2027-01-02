@@ -160,6 +160,9 @@ static napi_value f_actor_state(napi_env env, napi_callback_info info) {
 static napi_value f_actor_upgrade(napi_env env, napi_callback_info info) {
     ARGS(3); return num(env, atto_actor_upgrade(SYS(env, argv[0]), get_big(env, argv[1]), PROTO(env, argv[2])));
 }
+static napi_value f_actor_upgrade_limit(napi_env env, napi_callback_info info) {
+    ARGS(3); return num(env, atto_actor_upgrade_limit(SYS(env, argv[0]), get_big(env, argv[1]), (int64_t)get_big(env, argv[2])));
+}
 static napi_value f_actor_abi_json(napi_env env, napi_callback_info info) {
     ARGS(2);
     atto_system *s = SYS(env, argv[0]); atto_actor_id id = get_big(env, argv[1]);
@@ -390,7 +393,7 @@ static napi_value init(napi_env env, napi_value exports) {
         EXPORT("protocolSends", f_protocol_sends), EXPORT("protocolAnswers", f_protocol_answers), EXPORT("protocolState", f_protocol_state),
         EXPORT("protocolField", f_protocol_field), EXPORT("actorSpawn", f_actor_spawn),
         EXPORT("actorStop", f_actor_stop), EXPORT("actorState", f_actor_state),
-        EXPORT("actorUpgrade", f_actor_upgrade), EXPORT("actorAbiJson", f_actor_abi_json),
+        EXPORT("actorUpgrade", f_actor_upgrade), EXPORT("actorUpgradeLimit", f_actor_upgrade_limit), EXPORT("actorAbiJson", f_actor_abi_json),
         EXPORT("send", f_send), EXPORT("nextTurn", f_next_turn), EXPORT("turnOpen", f_turn_open),
         EXPORT("turnSend", f_turn_send), EXPORT("turnEnd", f_turn_end), EXPORT("hostRecv", f_host_recv),
         EXPORT("nextControl", f_next_control), EXPORT("heapGet", f_heap_get), EXPORT("heapSet", f_heap_set),

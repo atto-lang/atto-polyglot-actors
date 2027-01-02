@@ -255,6 +255,9 @@ public:
         check(atto_actor_upgrade(s_, id, next.get()), "atto_actor_upgrade");
         pending_[id] = std::move(handler);
     }
+    // Rolls a waiting upgrade back if its MIGRATE turn has not started in wait_ms from now, or
+    // at once for 0. The old handler keeps all mail. Throws ATTO_E_STATE if no upgrade waits.
+    void upgrade_limit(ActorId id, std::int64_t wait_ms) { check(atto_actor_upgrade_limit(s_, id, wait_ms), "atto_actor_upgrade_limit"); }
     void stop(ActorId id) { check(atto_actor_stop(s_, id), "atto_actor_stop"); }
     std::int32_t state(ActorId id) { std::int32_t st; check(atto_actor_state(s_, id, &st), "atto_actor_state"); return st; }
     void send(ActorId to, const char *type, const Bytes &payload = {}) {

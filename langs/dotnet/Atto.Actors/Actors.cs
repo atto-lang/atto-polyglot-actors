@@ -8,7 +8,7 @@ public static class Status
 {
     public const int Ok = 0, Idle = 1, InvalidArg = -1, AbiMismatch = -2, NoSuchActor = -3, Stale = -4,
         NotInTurn = -5, Protocol = -6, Payload = -7, Budget = -8, Admission = -9, Bounds = -10,
-        MailboxFull = -11, Buffer = -12, Ticket = -13, State = -14, GuestFault = -15, NoMemory = -16, NoReply = -17;
+        MailboxFull = -11, Buffer = -12, Ticket = -13, State = -14, GuestFault = -15, NoMemory = -16, NoReply = -17, Timeout = -18;
     public const int Running = 1, Failed = 2, Stopped = 3;
     public const int ControlFailed = 1, ControlStopped = 2, ControlDeadLetter = 3, ControlUpgraded = 4, ControlRolledBack = 5;
     public const ulong Host = 0;
@@ -398,6 +398,12 @@ public sealed unsafe class Runtime : IDisposable
         AttoException.Check(Native.atto_actor_upgrade(Sys, actor, next.Ptr), "upgrade");
         _pending[actor] = (handler, next);
     }
+
+    /// <summary>Rolls a waiting upgrade back if its MIGRATE turn has not started in waitMs from now, or at once
+    /// for 0. The old handler keeps all mail, and Controls reports ControlRolledBack with Timeout.
+    /// Throws State if no upgrade waits.</summary>
+    public void UpgradeLimit(ulong actor, long waitMs) =>
+        AttoException.Check(Native.atto_actor_upgrade_limit(Sys, actor, waitMs), "UpgradeLimit");
 
     internal void BeginMigration(ulong actor)
     {

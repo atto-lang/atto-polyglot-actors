@@ -153,6 +153,29 @@ class ActorTests(unittest.TestCase):
         self.assertEqual(atto.dec_f64(self.rt.recv()[2]), 3.5)  # behind it: new handler
         self.assertEqual([k for (_, k, _) in self.rt.controls()], [atto.CONTROL_UPGRADED])
 
+    def test_upgrade_that_waits_too_long(self):
+        a = self.rt.spawn("a", atto.Protocol(**COUNTER), counter)
+        v2 = atto.Protocol(receives={"Get": "unit"}, sends={"Value": "f64"}, state_version=2)
+        ran = []
+        self.rt.send(a, "Inc", 5)
+        self.rt.upgrade(a, v2, lambda t: ran.append("given up"))
+        self.rt.upgrade_limit(a, 60000)
+        with self.assertRaises(atto.AttoError) as e:
+            self.rt.send(a, "Inc", 1)  # it still waits
+        self.assertEqual(e.exception.status, atto.ATTO_E_PROTOCOL)
+        self.rt.upgrade_limit(a, 0)
+        self.assertEqual(self.rt.controls(), [(a, atto.CONTROL_ROLLED_BACK, atto.ATTO_E_TIMEOUT)])
+        with self.assertRaises(atto.AttoError) as e:
+            self.rt.upgrade_limit(a, 0)
+        self.assertEqual(e.exception.status, atto.ATTO_E_STATE)
+        self.rt.send(a, "Inc", 2)
+        self.rt.send(a, "Get")
+        self.rt.run()
+        self.assertEqual(atto.dec_i64(self.rt.recv()[2]), 7)  # no mail was lost
+        self.rt.upgrade(a, v2, lambda t: ran.append("next"))
+        self.rt.run()
+        self.assertEqual(ran, ["next"])
+
     def test_old_handler_answers_what_it_was_asked(self):
         get = dict(receives={"Get": "unit"}, answers={"Get": "Value"})
         a = self.rt.spawn("a", atto.Protocol(sends={"Value": "i64"}, **get), lambda t: t.reply("Value", 5))

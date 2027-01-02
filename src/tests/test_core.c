@@ -1,6 +1,7 @@
 /* Conformance tests for the native core (atto/actor.h).
  * Section references are to atto-spec/language/actor-language-host-abi-v1.md
  * and ffi-boundary-v1.md. */
+#define _POSIX_C_SOURCE 200809L   /* nanosleep */
 #include "atto/actor.h"
 
 #include <math.h>
@@ -8,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static int failures = 0, checks = 0;
 #define CHECK(cond) do { checks++; if (!(cond)) { failures++; \
@@ -467,6 +469,161 @@ static void test_upgrade_waits_for_staged_mail(void) {
         CHECK(count_controls(s, ATTO_CONTROL_DEAD_LETTER) == 0);
         atto_system_destroy(s);
     }
+}
+
+/* Takes the next notice, which must be a rollback because the time was over. */
+static void timed_out(atto_system *s, atto_actor_id actor) {
+    atto_actor_id who = 0; int32_t kind = 0, detail = 0;
+    EQ(atto_next_control(s, &who, &kind, &detail), ATTO_OK);
+    CHECK(who == actor && kind == ATTO_CONTROL_ROLLED_BACK && detail == ATTO_E_TIMEOUT);
+}
+
+static void upgrade_to_v2(atto_system *s, atto_actor_id c) {
+    atto_protocol *v2 = counter_v2();
+    EQ(atto_actor_upgrade(s, c, v2), ATTO_OK);
+    atto_protocol_destroy(v2);
+}
+
+static void nap_ms(long ms) { struct timespec t = {0, ms * 1000000}; nanosleep(&t, NULL); }
+
+/* Chapter 27 rule 12: a wait that is too long ends, and the old protocol keeps all mail. */
+static void test_upgrade_limit(void) {
+    atto_actor_id who; int32_t kind, detail;
+    for (int by_time = 0; by_time < 2; by_time++) {
+        atto_system *s = new_sys(1 << 20);
+        atto_actor_id c = spawn_counter(s, 4096);
+        uint8_t one[8]; atto_encode_i64(1, one);
+        EQ(atto_actor_upgrade_limit(NULL, c, 0), ATTO_E_INVALID_ARG);
+        EQ(atto_actor_upgrade_limit(s, c + 1, 0), ATTO_E_STALE);
+        EQ(atto_actor_upgrade_limit(s, c, 0), ATTO_E_STATE);              /* nothing waits */
+
+        send_i64(s, c, "Inc", 5); send_i64(s, c, "Inc", 2);
+        EQ(atto_send(s, c, "Get", NULL, 0), ATTO_OK);
+        upgrade_to_v2(s, c);
+        EQ(atto_actor_upgrade_limit(s, c, INT64_MAX), ATTO_OK);
+        v1_turn(s, "Inc");
+        EQ(atto_send(s, c, "Inc", one, 8), ATTO_E_PROTOCOL);              /* still waits */
+        EQ(atto_next_control(s, &who, &kind, &detail), ATTO_IDLE);
+        EQ(atto_actor_upgrade_limit(s, c, by_time ? 1 : 0), ATTO_OK);     /* replaces the limit */
+        if (by_time) nap_ms(5);
+        EQ(atto_send(s, c, "Inc", one, 8), ATTO_OK);                      /* v1 reads it again */
+        EQ(atto_send(s, c, "Dec", NULL, 0), ATTO_E_PROTOCOL);             /* no longer "try again" */
+        timed_out(s, c);
+        EQ(atto_next_control(s, &who, &kind, &detail), ATTO_IDLE);        /* reported once */
+        EQ(atto_actor_upgrade_limit(s, c, 0), ATTO_E_STATE);
+        v1_turn(s, "Inc"); v1_turn(s, "Get"); v1_turn(s, "Inc");          /* all mail, in order */
+        CHECK(host_value(s, NULL) == 7);
+
+        upgrade_to_v2(s, c);                                              /* a new upgrade has no limit */
+        nap_ms(2);
+        atto_turn_id t; char type[16];
+        CHECK(open_turn(s, &t, type) == ATTO_TURN_MIGRATE);
+        int64_t count; EQ(atto_heap_get_i64(s, t, 0, &count), ATTO_OK);
+        CHECK(count == 8);
+        EQ(atto_turn_end(s, t, ATTO_OK), ATTO_OK);
+        CHECK(count_controls(s, ATTO_CONTROL_UPGRADED) == 1);
+        atto_system_destroy(s);
+    }
+}
+
+/* Each call that depends on a waiting upgrade notices by itself that the time is over. */
+static void test_upgrade_limit_is_seen_everywhere(void) {
+    for (int by = 0; by < 7; by++) {
+        atto_system *s = new_sys(1 << 20);
+        atto_actor_id c = spawn_counter(s, 4096), from;
+        atto_protocol *p; atto_protocol_create(&p);
+        atto_protocol_receives(p, "Go", "unit");
+        atto_protocol_sends(p, "Inc", "i64");
+        EQ(atto_actor_spawn(s, "sender", "c", p, NULL, 0, 4096, 0, &from), ATTO_OK);
+        atto_protocol_destroy(p);
+        atto_turn_id sending, own, t; atto_ticket_id ticket; atto_ask_id ask; char type[16];
+        uint8_t one[8]; atto_encode_i64(1, one);
+
+        EQ(atto_send(s, from, "Go", NULL, 0), ATTO_OK);
+        EQ(atto_next_turn(s, &sending), ATTO_OK);
+        EQ(atto_turn_send(s, sending, c, "Inc", one, 8), ATTO_OK);        /* old mail that is not queued yet */
+        send_i64(s, c, "Inc", 1);
+        EQ(atto_next_turn(s, &own), ATTO_OK);                             /* and the actor is busy */
+        EQ(atto_turn_ticket(s, own, &ticket), ATTO_OK);
+        upgrade_to_v2(s, c);
+        EQ(atto_actor_upgrade_limit(s, c, 1), ATTO_OK);
+        nap_ms(3);
+        int64_t want = 2;
+        switch (by) {
+        case 0: EQ(atto_next_turn(s, &t), ATTO_IDLE); break;
+        case 1: break;                                                    /* atto_next_control, below */
+        case 2: send_i64(s, c, "Inc", 1); want++; break;
+        case 3: EQ(atto_turn_send(s, sending, c, "Inc", one, 8), ATTO_OK); want++; break;
+        case 4: EQ(atto_wake(s, ticket, "Inc", one, 8), ATTO_OK); want++; break;
+        case 5: EQ(atto_ask(s, c, "Inc", one, 8, &ask), ATTO_OK); want++; break;
+        case 6: upgrade_to_v2(s, c); EQ(atto_actor_upgrade_limit(s, c, -1), ATTO_OK); timed_out(s, c); break;
+        }
+        timed_out(s, c);
+        EQ(atto_turn_end(s, own, counter_turn(s, own)), ATTO_OK);         /* neither turn was disturbed */
+        EQ(atto_turn_end(s, sending, ATTO_OK), ATTO_OK);
+        run_all(s);
+        EQ(atto_send(s, c, "Get", NULL, 0), ATTO_OK);
+        run_all(s);
+        CHECK(host_value(s, NULL) == want);
+        CHECK(count_controls(s, ATTO_CONTROL_DEAD_LETTER) == 0);
+
+        /* The limit covers the wait, not the MIGRATE turn. */
+        upgrade_to_v2(s, c);
+        EQ(atto_actor_upgrade_limit(s, c, 1000000), ATTO_OK);
+        CHECK(open_turn(s, &t, type) == ATTO_TURN_MIGRATE);
+        EQ(atto_actor_upgrade_limit(s, c, 0), ATTO_E_STATE);
+        EQ(atto_turn_end(s, t, ATTO_OK), ATTO_OK);
+        CHECK(count_controls(s, ATTO_CONTROL_UPGRADED) == 1);
+        atto_system_destroy(s);
+    }
+}
+
+/* So does a plain reply. Here an actor answers itself: a wake comes from the actor. */
+static void test_reply_sees_the_upgrade_limit(void) {
+    atto_system *s = new_sys(1 << 20);
+    atto_protocol *v1, *v2;
+    atto_protocol_create(&v1); atto_protocol_create(&v2);
+    atto_protocol_receives(v1, "Ping", "unit");
+    atto_protocol_sends(v1, "Ping", "unit");
+    atto_protocol_state(v2, 2);
+    atto_actor_id a; atto_turn_id t; atto_ticket_id ticket;
+    EQ(atto_actor_spawn(s, "a", "c", v1, NULL, 0, 4096, 0, &a), ATTO_OK);
+    EQ(atto_send(s, a, "Ping", NULL, 0), ATTO_OK);
+    EQ(atto_next_turn(s, &t), ATTO_OK);
+    EQ(atto_turn_ticket(s, t, &ticket), ATTO_OK);
+    EQ(atto_wake(s, ticket, "Ping", NULL, 0), ATTO_OK);
+    EQ(atto_turn_end(s, t, ATTO_OK), ATTO_OK);
+    EQ(atto_next_turn(s, &t), ATTO_OK);
+    EQ(atto_actor_upgrade(s, a, v2), ATTO_OK);
+    EQ(atto_turn_reply(s, t, "Ping", NULL, 0), ATTO_E_PROTOCOL);          /* v2 cannot read it */
+    EQ(atto_actor_upgrade_limit(s, a, 1), ATTO_OK);
+    nap_ms(3);
+    EQ(atto_turn_reply(s, t, "Ping", NULL, 0), ATTO_OK);
+    timed_out(s, a);
+    atto_protocol_destroy(v1); atto_protocol_destroy(v2);
+    atto_system_destroy(s);
+}
+
+/* Two limits: the later one must survive the earlier one, and a dead actor has none. */
+static void test_upgrade_limits_of_several_actors(void) {
+    atto_system *s = new_sys(1 << 20);
+    atto_actor_id c[3];
+    for (int i = 0; i < 3; i++) {
+        c[i] = spawn_counter(s, 4096);
+        send_i64(s, c[i], "Inc", 1);
+        upgrade_to_v2(s, c[i]);
+    }
+    EQ(atto_actor_upgrade_limit(s, c[0], 40), ATTO_OK);
+    EQ(atto_actor_upgrade_limit(s, c[1], 1), ATTO_OK);
+    EQ(atto_actor_upgrade_limit(s, c[2], 1), ATTO_OK);
+    EQ(atto_actor_stop(s, c[2]), ATTO_OK);
+    CHECK(count_controls(s, ATTO_CONTROL_STOPPED) == 1);
+    nap_ms(3);
+    timed_out(s, c[1]);
+    nap_ms(50);
+    timed_out(s, c[0]);
+    CHECK(count_controls(s, ATTO_CONTROL_ROLLED_BACK) == 0);
+    atto_system_destroy(s);
 }
 
 /* Old mail can use up the heap the new fields need: the upgrade is dropped and mail goes on. */
@@ -962,6 +1119,10 @@ int main(void) {
     test_upgrade_finishes_old_mail();
     test_upgrade_waits_for_staged_mail();
     test_upgrade_dropped_for_budget();
+    test_upgrade_limit();
+    test_upgrade_limit_is_seen_everywhere();
+    test_reply_sees_the_upgrade_limit();
+    test_upgrade_limits_of_several_actors();
     test_upgrade_refusal_looks_at_the_kind();
     test_upgrade_waits_for_every_sender();
     test_answers_are_declared();

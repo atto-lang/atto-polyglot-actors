@@ -26,6 +26,7 @@ atto_status atto_actor_spawn(atto_system *sys, const char *name, const char *gue
 atto_status atto_actor_stop(atto_system *sys, atto_actor_id actor);
 atto_status atto_actor_state(atto_system *sys, atto_actor_id actor, int32_t *out_state);
 atto_status atto_actor_upgrade(atto_system *sys, atto_actor_id actor, const atto_protocol *next);
+atto_status atto_actor_upgrade_limit(atto_system *sys, atto_actor_id actor, int64_t wait_ms);
 atto_status atto_actor_abi_json(atto_system *sys, atto_actor_id actor, char *buf, uint32_t cap, uint32_t *len);
 atto_status atto_send(atto_system *sys, atto_actor_id to, const char *type, const uint8_t *payload, uint32_t len);
 atto_status atto_ask(atto_system *sys, atto_actor_id to, const char *type, const uint8_t *payload, uint32_t len, atto_ask_id *out);
