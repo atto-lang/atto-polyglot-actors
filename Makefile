@@ -38,7 +38,7 @@ $(BUILD):
 	mkdir -p $@
 
 $(BUILD)/test_core: src/tests/test_core.c src/actor.c src/include/atto/actor.h | $(BUILD)
-	$(CC) -std=c11 -Wall -Wextra -Werror $(CFLAGS) -Isrc/include src/tests/test_core.c src/actor.c -o $@ -lpthread
+	$(CC) -std=c11 -Wall -Wextra -Werror $(CFLAGS) -DNOW_MS=test_now_ms -Isrc/include src/tests/test_core.c src/actor.c -o $@ -lpthread
 
 $(BUILD)/test_cpp: src/tests/test_cpp.cpp src/include/atto/actor.hpp $(STLIB)
 	$(CXX) -std=c++17 -Wall -Wextra -Werror $(CFLAGS) -Isrc/include $< $(STLIB) -o $@ -lpthread
@@ -88,7 +88,7 @@ test: all $(BUILD)/test_core $(BUILD)/test_cpp $(BUILD)/test_native_image $(BUIL
 # Address + UB sanitizers over the same conformance suite.
 test-asan: $(IMAGES)/.built
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-	  -Isrc/include src/tests/test_core.c src/actor.c -o $(BUILD)/test_core_asan -lpthread
+	  -DNOW_MS=test_now_ms -Isrc/include src/tests/test_core.c src/actor.c -o $(BUILD)/test_core_asan -lpthread
 	$(BUILD)/test_core_asan
 	for slots in 4096u 4u; do \
 	  $(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -DREUSE_THRESHOLD=$$slots -DNOW_MS=test_now_ms \

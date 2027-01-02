@@ -32,8 +32,11 @@ add_executable(test_console_core tests/test_core.c)
 target_link_libraries(test_console_core PRIVATE atto_abi)
 add_test(NAME console_core COMMAND test_console_core)
 
-add_executable(test_core src/tests/test_core.c)
-target_link_libraries(test_core atto_actor_static)
+# It gives the core its own clock, so it compiles the core itself.
+add_executable(test_core src/tests/test_core.c src/actor.c)
+target_include_directories(test_core PRIVATE src/include)
+target_compile_definitions(test_core PRIVATE ATTO_ACTOR_BUILD=1 NOW_MS=test_now_ms)
+target_link_libraries(test_core PRIVATE Threads::Threads)
 add_test(NAME core COMMAND test_core)
 add_executable(test_cpp src/tests/test_cpp.cpp)
 set_target_properties(test_cpp PROPERTIES CXX_STANDARD 17)
